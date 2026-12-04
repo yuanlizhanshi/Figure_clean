@@ -1,0 +1,77 @@
+--- a/src/extension/internal/pdfoutput/placed-pages.cpp
++++ b/src/extension/internal/pdfoutput/placed-pages.cpp
+@@ -206,7 +206,7 @@
+             return false;
+         }
+         packed.resize(packed_size);
+-        auto const &crop = page->getCropBox();
++        auto const &crop = *page->getCropBox();
+         update.begin(at);
+         text << "<< /Type /XObject /Subtype /Form /BBox [" << number(crop.x1) << " " << number(crop.y1) << " "
+              << number(crop.x2) << " " << number(crop.y2) << "] /Resources ";
+--- a/src/extension/internal/pdfinput/placed-page.cpp
++++ b/src/extension/internal/pdfinput/placed-page.cpp
+@@ -53,7 +53,7 @@
+     auto *page = pdf->getPage(index);
+     if (!page) return fail("its selected page can't be read");
+     if (page->getRotate() % 360 != 0) return fail("its selected page is turned");
+-    auto const &c = page->getCropBox();
++    auto const &c = *page->getCropBox();
+     if (!std::isfinite(c.x1) || !std::isfinite(c.y1) || !std::isfinite(c.x2) || !std::isfinite(c.y2) || c.x2 <= c.x1 ||
+         c.y2 <= c.y1) {
+         return fail("its selected page has no area");
+--- a/src/extension/internal/pdfinput/ai-native-open.cpp
++++ b/src/extension/internal/pdfinput/ai-native-open.cpp
+@@ -152,8 +152,8 @@
+ std::optional<std::string> read_cached(std::string const &path, std::size_t limit)
+ {
+     GStatBuf stat;
+-    if (g_stat(path.c_str(), &stat) || stat.st_size <= 0 || std::uint64_t(stat.st_size) > limit) return {};
+-    if (g_stat((path + ".sha256").c_str(), &stat) || stat.st_size != 64) return {};
++    if (::g_stat(path.c_str(), &stat) || stat.st_size <= 0 || std::uint64_t(stat.st_size) > limit) return {};
++    if (::g_stat((path + ".sha256").c_str(), &stat) || stat.st_size != 64) return {};
+     gchar *data = nullptr, *digest = nullptr;
+     gsize size = 0, digest_size = 0;
+     bool const ok = g_file_get_contents(path.c_str(), &data, &size, nullptr) &&
+@@ -341,7 +341,7 @@
+             return;
+         }
+         GStatBuf stat;
+-        if (g_stat(path.c_str(), &stat)) return;
++        if (::g_stat(path.c_str(), &stat)) return;
+         auto const key = checksum(path + "|" + std::to_string(stat.st_size) + "|" + std::to_string(stat.st_mtime) +
+                                   "|" + poppler_get_version() + "|" + cairo_version_string() + "|" +
+                                   std::to_string(PAGE_STORE_FORMAT) + rendering);
+@@ -404,7 +404,7 @@
+             if (name.size() != 32 || name.find_first_not_of("0123456789abcdef") != std::string_view::npos) continue;
+             auto const folder = _base + G_DIR_SEPARATOR_S + entry;
+             GStatBuf stat;
+-            if (!g_stat(folder.c_str(), &stat) && g_file_test(folder.c_str(), G_FILE_TEST_IS_DIR)) {
++            if (!::g_stat(folder.c_str(), &stat) && g_file_test(folder.c_str(), G_FILE_TEST_IS_DIR)) {
+                 folders.emplace_back(std::int64_t(stat.st_mtime), folder);
+             }
+         }
+@@ -996,8 +996,8 @@
+     // An artboard the records only let one guess at lies where the page is.
+     if (ai->board_guessed) {
+         if (auto *first = pdf->getCatalog()->getPage(1)) {
+-            auto const &trim = first->getTrimBox();
+-            auto const &art = first->getArtBox();
++            auto const &trim = *first->getTrimBox();
++            auto const &art = *first->getArtBox();
+             AiNative::place_board_by_page(*ai, Geom::Rect(Geom::Point(trim.x1, trim.y1), Geom::Point(trim.x2, trim.y2)),
+                                           Geom::Rect(Geom::Point(art.x1, art.y1), Geom::Point(art.x2, art.y2)));
+         }
+@@ -1077,9 +1077,9 @@
+             reason = "its page " + std::to_string(i + 1) + " is turned or missing";
+             return {};
+         }
+-        auto const &crop = page->getCropBox();
+-        auto const &trim = page->getTrimBox();
+-        auto const &bleed = page->getBleedBox();
++        auto const &crop = *page->getCropBox();
++        auto const &trim = *page->getTrimBox();
++        auto const &bleed = *page->getBleedBox();
+         double const tw = trim.x2 - trim.x1, th = trim.y2 - trim.y1;
+         auto const &board = boards[i];
+         if (!std::isfinite(tw) || !std::isfinite(th) || tw <= 0 || th <= 0 ||

@@ -1,0 +1,13 @@
+include README.md LICENSE THIRD_PARTY_LICENSES.md environment.yml
+recursive-include docs *.md
+recursive-include scripts *.sh
+recursive-include patches *.md *.patch COPYING
+recursive-include app *.py
+prune archive
+prune third_party
+prune logs
+prune benchmarks
+prune test_pdf
+prune outputs
+prune tests/artifacts
+global-exclude *.py[cod] __pycache__

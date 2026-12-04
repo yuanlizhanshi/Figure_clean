@@ -1,0 +1,117 @@
+--- a/src/extension/internal/ai/ai-native-writer-text.cpp
++++ b/src/extension/internal/ai/ai-native-writer-text.cpp
+@@ -33,6 +33,7 @@
+ #include "document.h"
+ #include "helper/geom.h"
+ #include "libnrtype/Layout-TNG.h"
++#include "libnrtype/font-instance.h"
+ #include "object/sp-gradient.h"
+ #include "object/sp-pattern.h"
+ #include "object/sp-shape.h"
+@@ -542,6 +543,15 @@
+         unsigned units;
+         SPObject const *owner;
+     };
++    // FIGURECLEAN_CACHE: Illustrator 30.0 requires a glyph leaf even though it
++    // recomputes positions. Keep real shaped GIDs, never Unicode or subset IDs.
++    struct CachedGlyph
++    {
++        unsigned gid;
++        double advance;
++        std::shared_ptr<FontInstance> font;
++        double size;
++    };
+     struct Line
+     {
+         Geom::Point anchor;  ///< The x it is aligned to, on its baseline.
+@@ -561,6 +571,7 @@
+         bool automatic_hyphen = false;
+         SPObject const *hyphen_owner = nullptr;
+         std::vector<Char> chars;
++        std::vector<CachedGlyph> cached;
+     };
+     std::map<unsigned, Line> lines;
+     bool off_path = false;
+@@ -673,6 +684,24 @@
+             line.hyphen_owner = string->parent;
+         } else {
+             if (line.automatic_hyphen) why.insert("text after an automatic wrap hyphen");
++            // This first compatibility patch qualifies simple one-glyph BMP
++            // clusters only. Refuse complex clusters rather than fabricate a
++            // Unicode-to-glyph mapping or a misleading cache.
++            if (!it.hasGlyph() || c > 0xffff) {
++                why.insert("native text cache requires a visible single-glyph BMP cluster");
++                break;
++            }
++            auto const &glyph = layout.glyphs().at(it.glyphIndex());
++            auto const &span = glyph.span(&layout);
++            auto const cluster = glyph.characters(&layout);
++            auto const next = static_cast<std::size_t>(it.glyphIndex()) + 1;
++            if (cluster.size() != 1 || glyph.hidden || !glyph.glyph || !span.font ||
++                (next < layout.glyphs().size() && layout.glyphs()[next].in_character == glyph.in_character) ||
++                !span.font->LoadGlyph(glyph.glyph)) {
++                why.insert("native text cache has an unsupported cluster or missing glyph");
++                break;
++            }
++            line.cached.push_back({glyph.glyph, glyph.advance, span.font, span.font_size});
+             line.chars.push_back({std::string(bytes, n), c > 0xffff ? 2u : 1u, string->parent});
+         }
+         line.right = layout.characterBoundingBox(it).right();
+@@ -1035,6 +1064,11 @@
+         return it->second;
+     };
+ 
++    if (hidden) {
++        why.insert("native text cache for hidden overflow is not qualified");
++        return finish();
++    }
++
+     // The story: what was typed, a return ending each paragraph and a line break each line
+     // typed inside one, in runs of one set of features. A paragraph run ends at either, as
+     // Illustrator writes them.
+@@ -1142,8 +1176,43 @@
+         std::string const ordered = p.line && p.line->ordered_rtl ? std::format(" /7 << /0 {} >>", units) : "";
+         bool const hyphen = p.line && p.line->automatic_hyphen;
+         auto const extra = hyphen ? std::format(" /1 [ << /0 2 /1 {} /2 2 >> ]", units - 1) : "";
+-        laid += std::format(" /6 [ << /99 /S /15 << /0 {}{} /2 {} /5 {}{} >> /0 << /0 {} >> >> ] >> ", units,
+-                            extra, hyphen ? 1 : 0, ordered.empty() ? "false" : "true", ordered, pair(across, 0));
++        if (!p.line || p.line->cached.empty()) {
++            why.insert("native text cache for empty lines is not qualified");
++            return finish();
++        }
++        std::string cache;
++        if (p.line && !p.line->cached.empty()) {
++            auto cached = p.line->cached;
++            if (hyphen || p.line->ordered_rtl || p.end == End::Wrap) {
++                why.insert("native text cache for wrapped, hyphenated or bidi type is not qualified");
++                return finish();
++            }
++            // Adobe uses the last run's real space GID for the paragraph end.
++            auto const &last = cached.back();
++            auto const space = last.font->MapUnicodeChar(' ');
++            if (!space || !last.font->LoadGlyph(space)) {
++                why.insert("native text cache font has no space glyph");
++                return finish();
++            }
++            cached.push_back({space, last.font->Advance(space, false) * last.size, last.font, last.size});
++            for (std::size_t from = 0; from < cached.size();) {
++                auto to = from + 1;
++                while (to < cached.size() && cached[to].font == cached[from].font && cached[to].size == cached[from].size) ++to;
++                std::string ids, positions;
++                double x = 0;
++                for (auto k = from; k < to; ++k) {
++                    ids += std::to_string(cached[k].gid) + " ";
++                    positions += real(x * s) + " ";
++                    x += cached[k].advance;
++                }
++                positions += real(x * s);
++                cache += " << /99 /G /21 << /0 [ " + ids + "] /1 [ " + positions +
++                         " ] /2 [ 0.0 ] /5 1 >> >>";
++                from = to;
++            }
++        }
++        laid += std::format(" /6 [ << /99 /S /15 << /0 {}{} /2 {} /5 {}{} >> /0 << /0 {} >> /6 [{} ] >> ] >> ", units,
++                            extra, hyphen ? 1 : 0, ordered.empty() ? "false" : "true", ordered, pair(across, 0), cache);
+     }
+     // What an import's frame was too small to show: its paragraphs, in the last character's features.
+     Row const none{nullptr, 0};

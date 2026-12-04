@@ -1,0 +1,36 @@
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "figureclean"
+version = "0.2.0"
+description = "Conservative, validated structural cleaning of scientific PDFs"
+readme = "README.md"
+requires-python = ">=3.11"
+license = "AGPL-3.0-or-later"
+dependencies = ["pikepdf>=9", "zstandard>=0.23", "PyMuPDF>=1.24.4,<1.29", "fonttools>=4.50", "lxml>=5", "numpy>=1.26", "scipy>=1.11", "Pillow>=10", "scikit-image>=0.23"]
+
+[project.optional-dependencies]
+web = ["streamlit>=1.56", "pandas>=2"]
+native = ["cssselect>=1.2", "tinycss2>=1.2"]
+dev = ["pytest>=8", "matplotlib>=3.8", "playwright>=1.49", "ruff>=0.9", "build>=1.2"]
+
+[project.scripts]
+figureclean = "figureclean.cli:main"
+
+[tool.setuptools.packages.find]
+where = ["src"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+
+[tool.ruff]
+line-length = 110
+
+[tool.ruff.lint]
+select = ["E4", "E7", "E9", "F"]
+
+
+[tool.setuptools.package-data]
+figureclean = ["text/*.json"]

@@ -1,0 +1,25 @@
+# Local research, user documents and runtime data are never published.
+/archive/
+/third_party/
+/logs/
+/outputs/
+/test_pdf/
+/benchmarks/
+/tests/artifacts/
+/.figureclean-work/
+/build/
+/dist/
+*.egg-info/
+__pycache__/
+*.py[cod]
+.pytest_cache/
+.ruff_cache/
+.venv/
+.env
+.env.*
+!.env.example
+*.pdf
+*.ai
+*.ttf
+*.otf
+*.ttc
