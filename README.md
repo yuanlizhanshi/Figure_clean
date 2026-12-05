@@ -39,6 +39,10 @@ Open http://127.0.0.1:8501 :
 
 There is no main-page sidebar or preview-PDF download. Preview defaults to 300 DPI, subject to a pixel budget for oversized pages. Full diagnostic logs can be viewed and downloaded after failures.
 
+### PDF panel composition
+
+Choose **PDF 拼图** to upload multiple PDFs, reorder or remove pages, preview a grid at original physical sizes, and download one structured AI. Layout and label controls live in a dialog. The website calls `figureclean compose-ai`; the public API is `compose_ai(inputs, output, config)`. See [composition API, CLI and limits](docs/composition.md).
+
 ### CLI
 
 ```bash
@@ -146,6 +150,10 @@ streamlit run app/streamlit_app.py --server.address 127.0.0.1
 4. 查看预览，下载结构化 AI；多页输出每页一个 AI 的 ZIP。
 
 主界面没有侧栏，不提供预览 PDF 下载。预览默认 300 DPI，超大页面受像素预算限制。失败时可查看及下载完整日志。
+
+### PDF 拼图
+
+主页选择 **PDF 拼图**，上传多个 PDF，调整页面顺序或移除子图，按原始物理尺寸预排版，最终下载一个结构化 AI。排版与编号参数集中在弹窗中。网站调用 `figureclean compose-ai`，公开 API 为 `compose_ai(inputs, output, config)`。详见[拼图 API、CLI 与限制](docs/composition.md)。
 
 ### CLI
 

@@ -6,19 +6,15 @@ import json
 import logging
 import math
 import time
-import os
 from pathlib import Path
 import re
 import subprocess
-import sys
 import tempfile
 import zipfile
 
 import pikepdf
 import pymupdf
 import zstandard
-
-from .proof_geometry import adapt
 
 
 logger = logging.getLogger("figureclean.export_ai")
@@ -96,37 +92,19 @@ def export_ai(
     report = Path(report).resolve() if report else None
     if source == output or (report and report in (source, output)):
         raise ValueError("Input, output and report must be different files")
-    root = Path(os.environ.get("FIGURECLEAN_ROOT", Path.cwd()))
-    inkscape = os.environ.get(
-        "FIGURECLEAN_INKSCAPE", str(Path.home() / ".local/opt/figureclean/squashfs-root/AppRun")
+    from .proof_runtime import NativeRuntime
+
+    runtime = NativeRuntime(font_files, font)
+    options = dict(
+        font=font,
+        min_font_size=min_font_size,
+        max_font_size=max_font_size,
+        remove_backgrounds=remove_backgrounds,
+        remove_duplicates=remove_duplicates,
+        release_text_clipping=release_text_clipping,
+        canvas_width=canvas_width,
+        canvas_height=canvas_height,
     )
-    si = Path(os.environ.get("FIGURECLEAN_SI_PATH", root / "third_party/Scientific-Inkscape"))
-    proof = os.environ.get("FIGURECLEAN_PROOF")
-    env = os.environ.copy()
-    env["INKSCAPE_COMMAND"] = inkscape
-    config = Path.home() / ".local/opt/figureclean/fonts.conf"
-    if config.exists():
-        env.setdefault("FONTCONFIG_FILE", str(config))
-    fonts = font_files or [p for p in os.environ.get("FIGURECLEAN_FONT_FILES", "").split(os.pathsep) if p]
-    if not fonts:
-        fonts = [str(p) for p in Path("/mnt/c/Windows/Fonts").glob("arial*.ttf")]
-    if font:
-        # Fontconfig locates installed faces; configured_text verifies the exact family/style.
-        for style in ("Regular", "Bold", "Italic", "Bold Italic"):
-            matched = subprocess.run(
-                ["fc-match", "-f", "%{file}", f"{font}:style={style}"],
-                env=env,
-                capture_output=True,
-                text=True,
-                timeout=20,
-            )
-            candidate = matched.stdout.strip()
-            if matched.returncode == 0 and Path(candidate).is_file() and candidate not in fonts:
-                fonts.append(candidate)
-    if not si.joinpath("scientific_inkscape/flatten_plots.py").exists():
-        raise ValueError("Configure FIGURECLEAN_SI_PATH with Scientific Inkscape")
-    work = Path(os.environ.get("FIGURECLEAN_WORKDIR", root / ".figureclean-work")).resolve()
-    work.mkdir(parents=True, exist_ok=True)
     artifacts, reports = {}, []
     with pymupdf.open(source) as doc:
         selected = list(pages) if pages is not None else list(range(1, len(doc) + 1))
@@ -141,90 +119,17 @@ def export_ai(
         ):
             raise ValueError("Use .ai for one page, or .zip for multiple pages")
         for page in selected:
-            with tempfile.TemporaryDirectory(prefix="native-", dir=work) as folder:
+            with tempfile.TemporaryDirectory(prefix="native-", dir=runtime.work) as folder:
                 folder = Path(folder)
-                original, imported, flat, geometry, ai = [
-                    folder / n for n in ("input.pdf", "import.svg", "flat.svg", "geometry.svg", "result.ai")
-                ]
+                ai = folder / "result.ai"
                 if len(doc) == 1:
-                    original.write_bytes(source.read_bytes())
+                    pdf_bytes = source.read_bytes()
                 else:
                     with pymupdf.open() as single:
                         single.insert_pdf(doc, from_page=page - 1, to_page=page - 1)
-                        single.save(original)
-                run(
-                    [
-                        inkscape,
-                        str(original),
-                        "--pdf-font-strategy=keep",
-                        "--export-type=svg",
-                        "--export-filename=" + str(imported),
-                    ],
-                    env,
-                )
-                run(
-                    [
-                        sys.executable,
-                        str(Path(__file__).with_name("scientific_worker.py")),
-                        str(imported),
-                        str(flat),
-                        str(si),
-                        json.dumps(
-                            dict(
-                                fixtext=True,
-                                deepungroup=True,
-                                removerectw=remove_backgrounds,
-                                removeduppaths=remove_duplicates,
-                                removetextclips=release_text_clipping,
-                            )
-                        ),
-                    ],
-                    env,
-                )
-                try:
-                    logger.info("Page %s: adapting original glyph geometry", page)
-                    scene = adapt(
-                        original.read_bytes(),
-                        flat,
-                        geometry,
-                        fonts,
-                        font=font,
-                        min_font_size=min_font_size,
-                        max_font_size=max_font_size,
-                        remove_backgrounds=remove_backgrounds,
-                        canvas_width=canvas_width,
-                        canvas_height=canvas_height,
-                    )
-                except KeyError as exc:
-                    raise ValueError(
-                        f"Missing exact original font or text resource: {exc}. Supply --font-file."
-                    ) from exc
-                args = [
-                    str(geometry),
-                    "--export-extension=org.inkscape.output.ai.native",
-                    "--export-filename=" + str(ai),
-                ]
-                if proof:
-                    command = [proof, *args]
-                else:
-                    # The existing isolated PROOF build; all document files stay in its mounted workspace.
-                    mapped = [a.replace(str(root.resolve()), "/project") for a in args]
-                    if not folder.is_relative_to(root.resolve()):
-                        raise ValueError("Docker PROOF requires FIGURECLEAN_WORKDIR inside FIGURECLEAN_ROOT")
-                    command = [
-                        "docker",
-                        "exec",
-                        "-e",
-                        "LD_LIBRARY_PATH=/opt/proof-deps/lib:/opt/proof-deps/lib/x86_64-linux-gnu:/work/build/lib",
-                        "-e",
-                        "FONTCONFIG_FILE=/work/fonts.conf",
-                        "-e",
-                        "INKSCAPE_DATADIR=/work/PROOF-vector-workspace/share",
-                        "figureclean-proof-build",
-                        "/work/build/bin/inkscape",
-                        *mapped,
-                    ]
-                run(command, env)
+                        pdf_bytes = single.tobytes()
+                geometry, scene = runtime.prepare(pdf_bytes, folder, options)
+                runtime.write(geometry, ai)
                 checks = native_check(ai, len(scene["texts"]))
                 logger.info("Page %s: native validation passed: %s", page, checks)
                 name = f"{source.stem}_p{page}_clean.ai"

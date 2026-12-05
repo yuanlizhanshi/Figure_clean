@@ -50,6 +50,12 @@ def main():
         native.add_argument("--" + flag, action=argparse.BooleanOptionalAction, default=True)
     native.add_argument("--canvas-width", type=float, help="Canvas width in pt, without scaling content")
     native.add_argument("--canvas-height", type=float, help="Canvas height in pt, without scaling content")
+    compose = sub.add_parser("compose-ai", help="Compose multiple PDF panels into one native AI artboard")
+    compose.add_argument("--job", type=Path, required=True)
+    compose.add_argument("--output", type=Path, required=True)
+    compose.add_argument("--report", type=Path)
+    compose.add_argument("--log", type=Path)
+    compose.add_argument("--cache-dir", type=Path)
     args = parser.parse_args()
     if args.command == "export-ai":
         log_path = args.log or Path("logs") / ("export-ai-" + uuid.uuid4().hex + ".log")
@@ -65,8 +71,37 @@ def main():
         )
         print(f"Log: {log_path}", flush=True)
     try:
+        if args.command == "compose-ai":
+            from .compose import compose_ai
+
+            job = json.loads(args.job.read_text(encoding="utf-8"))
+            if (
+                not isinstance(job, dict)
+                or set(job) - {"inputs", "config"}
+                or not isinstance(job.get("inputs"), list)
+            ):
+                raise ValueError("Job requires inputs and optional config")
+            inputs = [(args.job.resolve().parent / p).resolve() for p in job["inputs"]]
+            log_path = (args.log or Path("logs") / ("compose-ai-" + uuid.uuid4().hex + ".log")).resolve()
+            protected = inputs + [args.job.resolve()]
+            outputs = [p.resolve() for p in (args.output, args.report, log_path) if p]
+            if any(p in protected for p in outputs) or len(set(outputs)) != len(outputs):
+                raise ValueError("Output, report and log must be distinct and must not overwrite inputs/job")
+            log_path.parent.mkdir(parents=True, exist_ok=True)
+            logging.basicConfig(
+                filename=log_path,
+                level=logging.INFO,
+                format="%(asctime)s %(levelname)s %(name)s %(message)s",
+                force=True,
+            )
+            logging.getLogger("figureclean.compose").info("Job %s", args.job)
+            print(f"Log: {log_path}", flush=True)
+            compose_ai(inputs, args.output, job.get("config"), report=args.report, cache_dir=args.cache_dir)
+            print(f"{len(inputs)} PDFs -> {args.output}")
+            return
         if args.command == "web":
             from .web.launcher import launch
+
             raise SystemExit(launch(args.host, args.port))
         if args.command == "export-ai":
             from .backends.proof_export import export_ai
