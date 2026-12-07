@@ -3,6 +3,7 @@ recursive-include docs *.md
 recursive-include scripts *.sh
 recursive-include patches *.md *.patch COPYING
 recursive-include app *.py
+recursive-include src/figureclean/text/afm *.afm README.txt
 prune archive
 prune third_party
 prune logs

@@ -477,6 +477,7 @@ def compose_ai(inputs, output, config=None, *, report=None, cache_dir=None):
     ):
         raise ValueError("Use a distinct .ai output and report; originals cannot be overwritten")
     runtime = NativeRuntime(config.font_files, config.cleanup.get("font"))
+    runtime.cleanup_options = dict(config.cleanup)
     if config.labels:
         label_path, font = label_face(config)
         font.close()

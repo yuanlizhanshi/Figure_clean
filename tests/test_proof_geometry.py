@@ -16,6 +16,7 @@ from figureclean.backends.proof_geometry import (
     fold_image_masks,
     split_paint_alpha,
     text_node,
+    resolve_missing_fonts,
 )
 from figureclean.text.glyph_parser import Glyph
 from figureclean.text.native_models import RichTextObject, RichTextRun
@@ -27,6 +28,27 @@ def fonts():
     if not path.exists():
         pytest.skip("Licensed Arial test fixture not installed")
     return FontCatalog([path])
+
+
+def test_missing_font_resolution_is_explicit_and_preserves_source(fonts):
+    obj = logical("A", [10], [0])
+    obj.glyphs[0].font_name = obj.runs[0].font_name = "Helvetica"
+    with pytest.raises(ValueError, match="Missing exact original"):
+        resolve_missing_fonts(obj, fonts, None, {"Helvetica": 0})
+    changed, report = resolve_missing_fonts(obj, fonts, "Arial", {"Helvetica": 0})
+    assert changed.glyphs[0].font_name == "ArialMT"
+    assert obj.glyphs[0].font_name == "Helvetica"
+    assert report[0]["source_font"] == "Helvetica"
+    assert fonts.character(changed.glyphs[0])["gid"] != 999999
+
+
+def test_font_fallback_rejects_missing_glyph_and_unknown_style(fonts):
+    obj = logical("\U0010ffff", [10], [0])
+    obj.glyphs[0].font_name = "Unavailable"
+    with pytest.raises(ValueError, match="style evidence"):
+        resolve_missing_fonts(obj, fonts, "Arial", {})
+    with pytest.raises(ValueError, match="covers"):
+        resolve_missing_fonts(obj, fonts, "Arial", {"Unavailable": 0})
 
 
 def logical(text="10−4", sizes=(10, 10, 7, 7), shifts=(0, 0, 4, 4)):
@@ -140,7 +162,9 @@ def test_separate_paint_alpha_keeps_compositing_boundary(opacity, groups):
 
 
 def test_actual_illustrator_correlation_acceptance():
-    folder = Path(__file__).resolve().parents[1] / "archive/2026-12-04/benchmarks/proof_native_v42/correlation"
+    folder = (
+        Path(__file__).resolve().parents[1] / "archive/2026-12-04/benchmarks/proof_native_v42/correlation"
+    )
     if not (folder / "acceptance.json").exists():
         pytest.skip("Local Illustrator observation artifact absent")
     report = json.loads((folder / "acceptance.json").read_text())
@@ -182,3 +206,58 @@ def test_unknown_stroke_width_does_not_crash_or_delete():
     )
     assert remove_unoccluding_white_panels(root, scene) == []
     assert len(root) == 1
+
+
+def test_verified_first_white_page_background_can_be_removed():
+    from figureclean.backends.proof_geometry import remove_unoccluding_white_panels
+
+    root = etree.fromstring(
+        f'<svg xmlns="{SVG}"><path id="p" transform="scale(1.33333)" style="fill:#ffffff;stroke:#ffffff"/></svg>'
+    )
+    scene = dict(
+        texts=[],
+        graphics=[
+            dict(
+                id="p",
+                type="path",
+                pdf_source=dict(width=None, bounds=[0, 0, 10, 10], seqno=0, fill=[1, 1, 1], drawing=0),
+            )
+        ],
+    )
+    assert len(remove_unoccluding_white_panels(root, scene)) == 1
+    assert len(root) == 0
+
+
+def test_metric_substitution_requires_measured_advance_compatibility(fonts):
+    obj = logical("A", [10], [0])
+    obj.glyphs[0].font_name = obj.runs[0].font_name = "MissingFace"
+    policy = {"strategy": "metric_compatible_substitution", "family": "Arial"}
+    obj.glyphs[0].advance_width = 100
+    with pytest.raises(ValueError, match="compatible advance"):
+        resolve_missing_fonts(obj, fonts, "Arial", {"MissingFace": 0}, policy)
+    face = fonts.fonts["ArialMT"]
+    obj.glyphs[0].advance_width = face["hmtx"]["A"][0] / face["head"].unitsPerEm * 10
+    changed, report = resolve_missing_fonts(obj, fonts, "Arial", {"MissingFace": 0}, policy)
+    assert changed.glyphs[0].font_name == "ArialMT"
+    assert report[0]["advance_difference_pt"] == pytest.approx(0)
+    assert report[0]["target_glyph_ids"] == [face.getGlyphID("A")]
+
+
+def test_strict_policy_overrides_default_fallback_family(fonts):
+    obj = logical("A", [10], [0])
+    obj.glyphs[0].font_name = "MissingFace"
+    with pytest.raises(ValueError, match="Missing exact original"):
+        resolve_missing_fonts(obj, fonts, "Arial", {"MissingFace": 0}, {"strategy": "strict_original"})
+
+
+def test_atomic_pdf_paints_keep_knockout_group():
+    root = etree.fromstring(
+        f'<svg xmlns="{SVG}"><path id="p" data-figureclean-pdf-knockout="true" '
+        'd="M0 0H10V10H0Z" fill="red" stroke="blue" fill-opacity=".6" stroke-opacity=".8"/></svg>'
+    )
+    report = split_paint_alpha(root)
+    group = root[0]
+    assert group.tag == f"{{{SVG}}}g"
+    assert group.get("{urn:x-proof:document:1}knockout") == "on"
+    assert len(group) == 2
+    assert report[0]["knockout"] is True

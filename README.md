@@ -6,7 +6,7 @@
 
 A local tool for scientific figures: **ordinary PDF → editable, structured AI**.
 
-The Python API, CLI and Streamlit website share one conversion pipeline. Scientific Inkscape restores logical text groups, FigureClean preserves source glyph geometry and styles, and patched PROOF writes native Illustrator editing records. Production conversion neither launches nor requires Adobe software.
+The Python API, CLI and interactive Composer website share one conversion pipeline. Scientific Inkscape restores logical text groups, FigureClean preserves source glyph geometry and styles, and patched PROOF writes native Illustrator editing records. Production conversion neither launches nor requires Adobe software.
 
 ### Installation
 
@@ -20,28 +20,22 @@ pip install -e '.[web,native]'
 
 Native AI export also requires **Inkscape, Scientific Inkscape, PROOF with this project's patch, and the original fonts**. Installing the Python package does not install those external programs. See [Backend setup / 后端配置](docs/backends.md). The verified environment is Linux/WSL; other platforms require suitable executable configuration.
 
-### Website
+### Interactive Composer (default)
 
 ```bash
+figureclean
+# Equivalent explicit entry points
 figureclean web
-# Choose a port
-figureclean web --port 8501
-# Compatibility entry point in a source checkout
-streamlit run app/streamlit_app.py --server.address 127.0.0.1
+figureclean composer --port 8765
+# Source checkout
+python app/composer.py
 ```
 
-Open http://127.0.0.1:8501 :
+Open http://127.0.0.1:8765. Upload PDFs onto the interactive canvas, select a panel to edit its typography and cleanup settings, drag or resize unlocked panels, then export structured AI. Project saving and reopening remain available.
 
-1. Upload a PDF; the options dialog opens automatically.
-2. Select pages, background/duplicate-path/text-mask cleanup, fonts, size limits and canvas dimensions.
-3. Confirm and wait for conversion.
-4. Preview the result and download structured AI. Multiple pages produce a ZIP containing one AI per page.
+Composer replaces the old Streamlit website. Do not use `streamlit run` to start FigureClean. The `web` installation extra now installs Composer dependencies.
 
-There is no main-page sidebar or preview-PDF download. Preview defaults to 300 DPI, subject to a pixel budget for oversized pages. Full diagnostic logs can be viewed and downloaded after failures.
-
-### PDF panel composition
-
-Choose **PDF 拼图** to upload multiple PDFs, reorder or remove pages, preview a grid at original physical sizes, and download one structured AI. Layout and label controls live in a dialog. The website calls `figureclean compose-ai`; the public API is `compose_ai(inputs, output, config)`. See [composition API, CLI and limits](docs/composition.md).
+The batch composition API and CLI remain available: `compose_ai(inputs, output, config)` and `figureclean compose-ai`. See [composition API, CLI and limits](docs/composition.md).
 
 ### CLI
 
@@ -82,7 +76,7 @@ result.export_pdf('cleaned.pdf')
 
 ### Supported scope
 
-Continuous text, mixed italics, superscripts/subscripts, sizes and rotation have been validated, alongside retention of vector graphics and existing raster images. Validation on real scientific samples does not guarantee success on every PDF. Complex shaping, unmatched logical text, missing fonts, certain patterns or masks may be rejected. The exporter does not silently substitute fonts or rasterize entire pages to work around unsupported content.
+Continuous text, mixed italics, superscripts/subscripts, sizes and rotation have been validated, alongside retention of vector graphics and existing raster images. Validation on real scientific samples does not guarantee success on every PDF. Complex shaping, unmatched logical text, missing fonts, certain patterns or masks may be rejected. Missing original fonts are resolved automatically from installed faces or metric-compatible aliases and every substitution is recorded in the report; pass `--fallback-font none --font-discovery off` to restore strict original-font matching. The exporter never rasterizes vector pages to work around unsupported content; aligned image masks may be folded into existing alpha, and non-uniformly stretched strokes may be expanded to vector paths, both recorded. See [corpus reliability and performance](docs/corpus-reliability.md).
 
 Each export checks native editing records. Reported structure counts come from the generated result; Illustrator acceptance is not rerun for every conversion. Native AI includes a PDF-compatible preview, but is not an ordinary PDF renamed to AI.
 
@@ -98,10 +92,11 @@ python -m build
 |---|---|
 | `src/figureclean/` | Python API, CLI, backends, cleanup and validation |
 | `src/figureclean/web/` | Complete website installed with the wheel |
-| `app/streamlit_app.py` | Compatibility launcher in a source checkout |
+| `app/composer.py` | Compatibility launcher in a source checkout |
 | `tests/` | Regression tests, primarily using synthetic PDFs |
 | `scripts/`, `patches/proof/` | Backend retrieval/build support and required patches |
 | `docs/` | Deployment, limitations and maintenance documentation |
+| `docs/corpus-reliability.md` | 128-file real-corpus reliability and performance acceptance |
 | Local `archive/` | Historical experiments and scientific test material; **never committed or packaged** |
 
 Third-party checkouts, scientific files, fonts, logs, generated results and caches are excluded from Git and distributions. See [Archive policy / 归档说明](docs/archive.md).
@@ -118,7 +113,7 @@ FigureClean uses **AGPL-3.0-or-later**. Scientific Inkscape and PROOF retain GPL
 
 本地科研图形整理工具：**普通 PDF → 可编辑的结构化 AI**。
 
-Python 包、CLI 和 Streamlit 网站使用同一条转换路径：Scientific Inkscape 恢复逻辑文字，FigureClean 保留原始字符几何与样式，修复后的 PROOF 写入原生 Illustrator 编辑记录。产品运行时不启动、不依赖 Adobe。
+Python 包、CLI 和 交互式 Composer 网站使用同一条转换路径：Scientific Inkscape 恢复逻辑文字，FigureClean 保留原始字符几何与样式，修复后的 PROOF 写入原生 Illustrator 编辑记录。产品运行时不启动、不依赖 Adobe。
 
 ### 安装
 
@@ -132,28 +127,22 @@ pip install -e '.[web,native]'
 
 原生 AI 导出还需要配置 **Inkscape、Scientific Inkscape、带本项目补丁的 PROOF，以及原始字体**。安装 Python 包本身不会安装这些外部程序，详见 [后端配置](docs/backends.md)。当前验证环境为 Linux/WSL；其他平台需自行配置对应可执行文件。
 
-### 网站
+### 交互式 Composer（默认入口）
 
 ```bash
+figureclean
+# Equivalent explicit entry points
 figureclean web
-# Choose a port
-figureclean web --port 8501
-# Source checkout compatibility entry
-streamlit run app/streamlit_app.py --server.address 127.0.0.1
+figureclean composer --port 8765
+# Source checkout
+python app/composer.py
 ```
 
-打开 http://127.0.0.1:8501 ：
+打开 http://127.0.0.1:8765。上传 PDF 到交互式画布，选中子图调整字体和清理参数，拖动或等比例缩放未锁定的子图，最后导出结构化 AI。支持保存及重新打开项目。
 
-1. 上传 PDF，自动弹出参数窗口。
-2. 选择页面、背景/重复路径/文字蒙版清理、字体字号及画板尺寸。
-3. 点击确定，等待转换。
-4. 查看预览，下载结构化 AI；多页输出每页一个 AI 的 ZIP。
+Composer 已替代旧 Streamlit 网页，不再使用 `streamlit run` 启动 FigureClean。`web` 安装选项现在安装 Composer 依赖。
 
-主界面没有侧栏，不提供预览 PDF 下载。预览默认 300 DPI，超大页面受像素预算限制。失败时可查看及下载完整日志。
-
-### PDF 拼图
-
-主页选择 **PDF 拼图**，上传多个 PDF，调整页面顺序或移除子图，按原始物理尺寸预排版，最终下载一个结构化 AI。排版与编号参数集中在弹窗中。网站调用 `figureclean compose-ai`，公开 API 为 `compose_ai(inputs, output, config)`。详见[拼图 API、CLI 与限制](docs/composition.md)。
+批量拼图 API 和 CLI 保留：`compose_ai(inputs, output, config)` 和 `figureclean compose-ai`。详见[拼图 API、CLI 与限制](docs/composition.md)。
 
 ### CLI
 
@@ -194,7 +183,7 @@ result.export_pdf('cleaned.pdf')
 
 ### 支持范围
 
-已验证连续文字、混合斜体、上下标、字号及旋转；保留矢量图形和原有栅格图像。已有实际科研样本验证不代表任意 PDF 都能成功。复杂文字 shaping、无法匹配的逻辑文字、缺失字体、特定图案或蒙版可能被拒绝。不会静默替换字体或以整页栅格化规避问题。
+已验证连续文字、混合斜体、上下标、字号及旋转；保留矢量图形和原有栅格图像。已有实际科研样本验证不代表任意 PDF 都能成功。复杂文字 shaping、无法匹配的逻辑文字、缺失字体、特定图案或蒙版可能被拒绝。缺失原始字体会自动从系统已安装 face 或度量兼容别名中解析，所有替换均写入报告；使用 `--fallback-font none --font-discovery off` 可恢复严格原始字体匹配。不会以整页栅格化规避问题；对齐的图像 mask 可合入现有 alpha，非均匀拉伸的描边可展开为矢量路径，均会留痕。详见[语料可靠性与性能验收](docs/corpus-reliability.md)。
 
 每次导出检查原生编辑记录。报告中的结构计数来自生成结果，并非每次都运行 Illustrator 验收。原生 AI 中包含 PDF 兼容预览，但不是普通 PDF 改名。
 
@@ -208,7 +197,7 @@ python -m build
 
 - `src/figureclean/`：Python API、CLI、后端、清理与验证。
 - `src/figureclean/web/`：随 wheel 安装的完整网站。
-- `app/streamlit_app.py`：源码兼容启动入口。
+- `app/composer.py`：源码兼容启动入口。
 - `tests/`：主要使用合成 PDF 的回归测试。
 - `scripts/`、`patches/proof/`：后端获取与构建支持、必要补丁。
 - `docs/`：部署、限制及维护说明。
@@ -221,3 +210,39 @@ python -m build
 ### 许可证
 
 FigureClean 使用 **AGPL-3.0-or-later**。Scientific Inkscape / PROOF 保留其 GPL-2.0-or-later 许可证，PROOF 修改补丁按上游许可证提供。Python 包不捆绑 Adobe、Microsoft 字体或第三方后端二进制。参见 [第三方声明](THIRD_PARTY_LICENSES.md)。
+
+## Figure scaling / 图形缩放
+
+Use `figureclean scale-ai figure.pdf --width-mm 180 --output figure_180mm.ai` or the **尺寸与字体** website entry. Uniform geometry scaling, independent typography, preserved rich-text ratios, stroke control and layout diagnostics are available. See [API, CLI and limitations](docs/scaling.md).
+
+使用上述 CLI 或网页的 **尺寸与字体** 入口，可等比例缩放图形、独立设置字体字号、保留富文本比例并控制描边；布局诊断会报告新增重叠。详见[API、CLI 与限制说明](docs/scaling.md)。
+
+### Constraint-based scientific layout / 科研图约束布局
+
+After setting size and typography, optionally enable automatic layout in the scaling dialog,
+or supply a `layout` section to `figureclean scale-ai --config preset.json`.
+The optimizer measures actual font outlines and uses Kiwi to allocate axis margins and
+uniformly transform each data region. Native rich text remains editable.
+See [layout API, validation and limits](docs/layout.md).
+
+设置尺寸和字体后，可在缩放参数弹窗中启用自动布局，或为 CLI 参数文件添加 `layout`。
+布局器使用真实字形范围和 Kiwi 分配坐标轴边距，统一变换数据区，保留可编辑原生富文本。
+详见[布局接口、实测及限制](docs/layout.md)。
+
+## Interactive Composer / 交互式拼图
+
+A separate local FastAPI + Fabric.js editor supports freeform PDF panel arrangement,
+physical millimeter inputs, scientific formatting, native labels, project save/open,
+and native AI export. Composer is the default website.
+
+```bash
+pip install -e '.[composer]'
+figureclean composer --port 8765
+```
+
+Open http://127.0.0.1:8765. See [Composer guide](docs/composer.md) and
+[measured validation and limits](docs/composer-validation.md).
+
+新增独立的 FastAPI + Fabric.js 本地编辑器，支持自由摆放 PDF panel、毫米输入、科研字体设置、
+原生标签、项目保存重开及原生 AI 导出。Composer 是默认网页。启动命令同上，
+访问 http://127.0.0.1:8765；详细操作和已知限制见上述中英双语文档。

@@ -24,6 +24,15 @@ def test_module_cli_available():
     assert "one-based" in result.stdout
 
 
+def test_invalid_export_options_are_rejected(tmp_path):
+    source = tmp_path / "original.pdf"
+    source.write_bytes(b"original")
+    with pytest.raises(ValueError, match="font_discovery"):
+        export_ai(source, tmp_path / "out.ai", font_discovery="maybe")
+    with pytest.raises(ValueError, match="repair_resources"):
+        export_ai(source, tmp_path / "out.ai", repair_resources="maybe")
+
+
 def test_ordinary_pdf_is_not_native_ai(tmp_path):
     import pymupdf
 

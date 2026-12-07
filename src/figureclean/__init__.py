@@ -1,8 +1,49 @@
-from .api import CleanResult, FigureCleaner
+"""Public FigureClean API with lazy imports for the native export path."""
+
+from importlib import import_module
+
 from .config import CleanConfig
 
-__all__ = ["CleanConfig", "CleanResult", "FigureCleaner", "export_ai", "compose_ai"]
 __version__ = "0.2.0"
+
+__all__ = [
+    "CleanConfig",
+    "CleanResult",
+    "FigureCleaner",
+    "export_ai",
+    "compose_ai",
+    "ScaleConfig",
+    "TypographyConfig",
+    "StrokeConfig",
+    "scale_ai",
+    "LayoutConfig",
+    "LayoutInfeasible",
+    "FigureComposer",
+    "PanelInstance",
+]
+
+_LAZY = {
+    "CleanResult": (".api", "CleanResult"),
+    "FigureCleaner": (".api", "FigureCleaner"),
+    "ScaleConfig": (".scaling", "ScaleConfig"),
+    "TypographyConfig": (".scaling", "TypographyConfig"),
+    "StrokeConfig": (".scaling", "StrokeConfig"),
+    "scale_ai": (".scaling", "scale_ai"),
+    "LayoutConfig": (".layout", "LayoutConfig"),
+    "LayoutInfeasible": (".layout", "LayoutInfeasible"),
+    "FigureComposer": (".composer", "FigureComposer"),
+    "PanelInstance": (".composer", "PanelInstance"),
+}
+
+
+def __getattr__(name):
+    target = _LAZY.get(name)
+    if target is None:
+        raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
+    module, attribute = target
+    value = getattr(import_module(module, __name__), attribute)
+    globals()[name] = value
+    return value
 
 
 def export_ai(*args, **kwargs):

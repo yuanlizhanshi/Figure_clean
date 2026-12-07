@@ -1,25 +1,51 @@
-"""The website must launch from the installed package, not a checkout's app/ folder."""
+"""The default website is the packaged interactive Composer."""
 
-from pathlib import Path
-import subprocess
 import sys
+
+import pytest
+
+from figureclean import cli
 from figureclean.web import launcher
 
 
-def test_launcher_uses_packaged_app(monkeypatch, tmp_path):
+def test_launcher_uses_composer(monkeypatch, tmp_path):
+    import uvicorn
+    from figureclean.web.composer_server import app
+
     calls = []
     monkeypatch.chdir(tmp_path)
-    monkeypatch.setattr(launcher.subprocess, "call", lambda cmd: calls.append(cmd) or 0)
-    assert launcher.launch(port=8765) == 0
-    command = calls[0]
-    assert Path(command[4]).is_file()
-    assert command[4].endswith("figureclean/web/app.py")
-    assert command[-1] == "false"
-    assert command[command.index("--server.port") + 1] == "8765"
+    monkeypatch.setattr(uvicorn, "run", lambda application, **kw: calls.append((application, kw)))
+    assert launcher.launch() == 0
+    assert calls == [(app, {"host": "127.0.0.1", "port": 8765})]
 
 
-def test_web_cli_help():
-    result = subprocess.run(
-        [sys.executable, "-m", "figureclean.cli", "web", "--help"], capture_output=True, text=True
-    )
-    assert result.returncode == 0 and "--port" in result.stdout
+@pytest.mark.parametrize("arguments", [[], ["web"], ["composer"]])
+def test_default_entry_points(monkeypatch, arguments):
+    calls = []
+    monkeypatch.setattr(sys, "argv", ["figureclean", *arguments])
+    monkeypatch.setattr(launcher, "launch", lambda *args: calls.append(args))
+    cli.main()
+    assert calls == [("127.0.0.1", 8765)]
+
+
+def test_web_custom_port(monkeypatch):
+    calls = []
+    monkeypatch.setattr(sys, "argv", ["figureclean", "web", "--port", "8766"])
+    monkeypatch.setattr(launcher, "launch", lambda *args: calls.append(args))
+    cli.main()
+    assert calls == [("127.0.0.1", 8766)]
+
+
+def test_launcher_rejects_public_binding():
+    with pytest.raises(ValueError, match="loopback"):
+        launcher.launch("0.0.0.0")
+
+
+def test_composer_homepage():
+    from fastapi.testclient import TestClient
+    from figureclean.web.composer_server import app
+
+    with TestClient(app) as client:
+        response = client.get("/")
+    assert response.status_code == 200
+    assert "canvas" in response.text.lower()

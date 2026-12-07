@@ -1,0 +1,651 @@
+"""Physical-unit freeform composition over the existing native scene pipeline."""
+
+from dataclasses import asdict, dataclass, field
+import copy
+import hashlib
+import json
+import math
+import os
+from pathlib import Path
+import tempfile
+import uuid
+import zipfile
+
+from lxml import etree
+import pymupdf
+
+from .compose import MM, INKSCAPE, namespace_svg, atomic_bytes
+from .backends.proof_geometry import PX, SVG, FontCatalog
+from .backends.proof_runtime import NativeRuntime
+from .backends.proof_export import native_check, run
+from .scaling import ScaleConfig, TypographyConfig, StrokeConfig, normalize_scene, validate_export
+from .layout import LayoutConfig, optimize_scene
+from .audit import StageAudit
+from .fonts import FontResolutionConfig, installed_faces
+from .pdf_validation import validate_pdf_resources
+from .cache import cache_consumer, seal, valid, serialized_stage, source_font_names
+
+
+@dataclass
+class PanelInstance:
+    id: str
+    source_id: str
+    x_pt: float
+    y_pt: float
+    width_pt: float
+    height_pt: float
+    name: str = "Panel"
+    rotation_deg: float = 0
+    z_index: int = 0
+    locked: bool = False
+    visible: bool = True
+    mode: str = "proportional"
+    formatting_width_pt: float | None = None
+    typography_config: dict = field(default_factory=dict)
+    stroke_config: dict = field(default_factory=dict)
+    layout_config: dict = field(default_factory=dict)
+    font_resolution: dict = field(default_factory=dict)
+
+
+def finite(value, name, positive=False):
+    if isinstance(value, bool) or not isinstance(value, (int, float)) or not math.isfinite(value):
+        raise ValueError(f"{name} must be finite")
+    if positive and value <= 0:
+        raise ValueError(f"{name} must be positive")
+    return value
+
+
+class FigureComposer:
+    """Store canonical coordinates in points; serialize scenes once on export."""
+
+    def __init__(self, width_mm=183, height_mm=210, *, workspace=None):
+        finite(width_mm, "width", True)
+        finite(height_mm, "height", True)
+        self.workspace = Path(workspace or tempfile.mkdtemp(prefix="composer-", dir=self._work())).resolve()
+        self.workspace.mkdir(parents=True, exist_ok=True)
+        (self.workspace / "assets").mkdir(exist_ok=True)
+        self.project = dict(
+            version=1,
+            artboard=dict(width_pt=width_mm * MM, height_pt=height_mm * MM, margin_pt=5 * MM),
+            sources={},
+            panels=[],
+            shapes=[],
+            guides=[],
+        )
+
+    @staticmethod
+    def _work():
+        path = Path.cwd() / ".figureclean-work"
+        path.mkdir(exist_ok=True)
+        return path
+
+    def import_pdf(self, path):
+        """Copy source bytes and register each page as a reusable resource."""
+        path = Path(path)
+        data = path.read_bytes()
+        if len(data) > 100 * 1024 * 1024:
+            raise ValueError("PDF exceeds 100 MB")
+        digest = hashlib.sha256(data).hexdigest()
+        target = self.workspace / "assets" / (digest + ".pdf")
+        sources = []
+        with pymupdf.open(stream=data, filetype="pdf") as doc:
+            if doc.needs_pass or len(doc) > 200:
+                raise ValueError("Use an unencrypted PDF with at most 200 pages")
+            validate_pdf_resources(data)
+            atomic_bytes(target, data)
+            for index, page in enumerate(doc):
+                sid = f"{digest[:24]}-{index + 1}"
+                source = dict(
+                    id=sid,
+                    file=f"assets/{digest}.pdf",
+                    name=path.name,
+                    page=index + 1,
+                    width_pt=page.rect.width,
+                    height_pt=page.rect.height,
+                )
+                self.project["sources"][sid] = source
+                sources.append(source)
+        return sources
+
+    def add_pdf(self, path, *, page=1, name=None, x_mm=5, y_mm=5, width_mm=None):
+        sources = self.import_pdf(path)
+        if not 1 <= page <= len(sources):
+            raise ValueError("Invalid one-based page")
+        return self.add_panel(sources[page - 1]["id"], name=name, x_mm=x_mm, y_mm=y_mm, width_mm=width_mm)
+
+    def add_panel(self, source_id, *, name=None, x_mm=5, y_mm=5, width_mm=None):
+        source = self.project["sources"][source_id]
+        width = width_mm * MM if width_mm else source["width_pt"]
+        panel = PanelInstance(
+            uuid.uuid4().hex,
+            source_id,
+            x_mm * MM,
+            y_mm * MM,
+            width,
+            width * source["height_pt"] / source["width_pt"],
+            name or f"Panel {len(self.project['panels']) + 1}",
+            z_index=len(self.project["panels"]),
+        )
+        self.project["panels"].append(asdict(panel))
+        return self.project["panels"][-1]
+
+    def set_typography(self, font_family=None, font_size_pt=None, **options):
+        config = dict(options)
+        if font_family:
+            config["font_family"] = font_family
+        if font_size_pt:
+            config.update(mode="target", target_font_size_pt=font_size_pt)
+        TypographyConfig(**config)
+        for panel in self.project["panels"]:
+            panel["mode"] = "scientific"
+            panel["formatting_width_pt"] = panel["width_pt"]
+            panel["typography_config"] = copy.deepcopy(config)
+
+    def optimize_panel_layouts(self):
+        for panel in self.project["panels"]:
+            panel["mode"] = "scientific"
+            panel["layout_config"] = dict(mode="flexible_height")
+
+    def validate(self):
+        p = self.project
+        if p.get("version") != 1 or len(p["panels"]) > 100:
+            raise ValueError("Unsupported project version or more than 100 panels")
+        for key in ("width_pt", "height_pt"):
+            value = finite(p["artboard"][key], key, True)
+            if value > 14400:
+                raise ValueError("Artboard exceeds 200 inches")
+        if finite(p["artboard"].get("margin_pt", 0), "Margin") < 0:
+            raise ValueError("Margin must be nonnegative")
+        ids = []
+        for panel in p["panels"]:
+            PanelInstance(**panel)
+            ids.append(panel["id"])
+            if panel["source_id"] not in p["sources"]:
+                raise ValueError("Missing panel source")
+            for key in ("x_pt", "y_pt", "width_pt", "height_pt", "rotation_deg"):
+                finite(panel[key], key, key in ("width_pt", "height_pt"))
+            if panel["mode"] not in ("proportional", "scientific"):
+                raise ValueError("Unknown scaling mode")
+            if panel.get("formatting_width_pt") is not None:
+                finite(panel["formatting_width_pt"], "Formatting width", True)
+            TypographyConfig(**panel["typography_config"])
+            FontResolutionConfig(**panel.get("font_resolution", {}))
+            StrokeConfig(**panel["stroke_config"])
+            if panel["layout_config"]:
+                LayoutConfig(**panel["layout_config"])
+        if len(ids) != len(set(ids)):
+            raise ValueError("Duplicate panel IDs")
+        for shape in p["shapes"]:
+            if shape.get("type") not in ("text", "line", "arrow", "rectangle", "ellipse", "bracket"):
+                raise ValueError("Unknown auxiliary shape")
+            for key in ("x_pt", "y_pt", "rotation_deg", "width_pt", "height_pt"):
+                finite(shape.get(key, 0), key)
+            finite(shape.get("font_size_pt", 8), "font size", True)
+            finite(shape.get("stroke_width_pt", 0.5), "stroke width", True)
+            if shape.get("panel_id") and shape["panel_id"] not in ids:
+                raise ValueError("Label references a missing panel")
+        for guide in p["guides"]:
+            if guide["axis"] not in ("x", "y"):
+                raise ValueError("Guide axis must be x or y")
+            finite(guide["pt"], "Guide position")
+        for source in p["sources"].values():
+            path = (self.workspace / source["file"]).resolve()
+            if not path.is_relative_to(self.workspace / "assets") or not path.is_file():
+                raise ValueError("Invalid or missing source asset")
+        return p
+
+    def save_project(self, output):
+        self.validate()
+        import io
+
+        data = io.BytesIO()
+        with zipfile.ZipFile(data, "w", zipfile.ZIP_DEFLATED) as archive:
+            archive.writestr("project.json", json.dumps(self.project, ensure_ascii=False))
+            for path in sorted({s["file"] for s in self.project["sources"].values()}):
+                archive.write(self.workspace / path, path)
+        atomic_bytes(Path(output), data.getvalue())
+
+    @classmethod
+    def open_project(cls, path, *, workspace=None):
+        obj = cls(workspace=workspace)
+        with zipfile.ZipFile(path) as archive:
+            infos = archive.infolist()
+            if sum(i.file_size for i in infos) > 500 * 1024 * 1024:
+                raise ValueError("Project exceeds 500 MB")
+            project = json.loads(archive.read("project.json"))
+            for source in project["sources"].values():
+                relative = Path(source["file"])
+                target = (obj.workspace / relative).resolve()
+                if relative.is_absolute() or not target.is_relative_to(obj.workspace / "assets"):
+                    raise ValueError("Unsafe project asset path")
+                target.parent.mkdir(parents=True, exist_ok=True)
+                atomic_bytes(target, archive.read(str(relative)))
+            obj.project = project
+        obj.validate()
+        return obj
+
+    @cache_consumer
+    @serialized_stage
+    def prepare_panel(self, panel, runtime=None):
+        """Recompute from a versioned original scene, never from a resized preview."""
+        resolution = FontResolutionConfig(**panel.get("font_resolution", {}))
+        requested_family = panel["typography_config"].get("font_family")
+        runtime = runtime or NativeRuntime(font=requested_family or resolution.family)
+        if resolution.family != "Arial":
+            for path in NativeRuntime(font=resolution.family).fonts:
+                if path not in runtime.fonts:
+                    runtime.fonts.append(path)
+        source = self.project["sources"][panel["source_id"]]
+        data = (self.workspace / source["file"]).read_bytes()
+        # Resolve exact PostScript faces, never accept fontconfig fallback aliases.
+        needed = source_font_names(self.workspace / "cache", data, source["page"])
+        catalog = FontCatalog(runtime.fonts, audit_cache=self.workspace / "cache")
+        known = set(catalog.fonts)
+        missing = needed - known
+        if missing:
+            discovered = installed_faces(missing, runtime.env)
+            runtime.fonts.extend(discovered)
+            if discovered:
+                extra = FontCatalog(discovered, audit_cache=self.workspace / "cache")
+                catalog.fonts.update(extra.fonts)
+                catalog.audit.extend(extra.audit)
+            # The local workflow explicitly permits Arial for unavailable faces.
+            # The adapter verifies PDF style flags and coverage before substitution.
+        source_fonts = [
+            item["path"]
+            for item in catalog.audit
+            if item["postscript"] in needed
+            or (
+                catalog.fonts[item["postscript"]]["name"].getDebugName(16)
+                or catalog.fonts[item["postscript"]]["name"].getDebugName(1)
+            )
+            in {"Arial", resolution.family}
+        ]
+        key = hashlib.sha256(
+            data
+            + json.dumps(panel.get("font_resolution", {}), sort_keys=True).encode()
+            + str(source["page"]).encode()
+            + str(runtime.fingerprint(stage="geometry", font_files=source_fonts)).encode()
+        ).hexdigest()
+        base = self.workspace / "cache" / key
+        base.mkdir(parents=True, exist_ok=True)
+        cache = base / "scene.json"
+        os.utime(base, None)
+        base_files = [cache, base / "geometry.svg", base / "input.pdf"]
+        if valid(base / "manifest.json", base_files):
+            scene = json.loads(cache.read_text())
+            geometry = base / "geometry.svg"
+            single_data = (base / "input.pdf").read_bytes()
+        else:
+            with pymupdf.open(stream=data, filetype="pdf") as doc, pymupdf.open() as single:
+                single.insert_pdf(doc, from_page=source["page"] - 1, to_page=source["page"] - 1)
+                single[0].remove_rotation()
+                single_data = single.tobytes()
+            geometry, scene = runtime.prepare(
+                single_data,
+                base,
+                dict(
+                    remove_backgrounds=True,
+                    remove_duplicates=True,
+                    release_text_clipping=True,
+                    fallback_font_family="Arial",
+                    font_resolution=panel.get("font_resolution", {}),
+                ),
+            )
+            atomic_bytes(cache, json.dumps(scene).encode())
+            seal(base / "manifest.json", base_files)
+        settings = {
+            k: panel[k] for k in ("width_pt", "mode", "typography_config", "stroke_config", "layout_config")
+        }
+        settings["width_pt"] = round(settings["width_pt"], 9)
+        settings["formatting_width_pt"] = (
+            round(panel["formatting_width_pt"], 9) if panel.get("formatting_width_pt") else None
+        )
+        variant = hashlib.sha256(
+            json.dumps(settings, sort_keys=True).encode()
+            + Path(__file__).read_bytes()
+            + Path(__file__).with_name("layout.py").read_bytes()
+            + Path(__file__).with_name("scaling.py").read_bytes()
+            + json.dumps([(f["postscript"], f["sha256"]) for f in catalog.audit]).encode()
+        ).hexdigest()[:24]
+        folder = base / variant
+        folder.mkdir(exist_ok=True)
+        target, report = folder / "scene.svg", folder / "report.json"
+        if valid(folder / "manifest.json", [report, target]):
+            return target, json.loads(report.read_text())
+        scientific = panel["mode"] == "scientific"
+        typography = panel["typography_config"] if scientific else {}
+        stroke = panel["stroke_config"] if scientific else {}
+        reference_width = (
+            (panel.get("formatting_width_pt") or panel["width_pt"]) if scientific else panel["width_pt"]
+        )
+        audit = StageAudit(folder / "stage-audit.json")
+        previous_audit = base / "stage-audit.json"
+        if previous_audit.exists():
+            audit.report = json.loads(previous_audit.read_text())
+        result = audit.run(
+            "typography",
+            normalize_scene,
+            geometry,
+            scene,
+            target,
+            ScaleConfig(target_width_mm=reference_width / MM),
+            TypographyConfig(**typography),
+            StrokeConfig(**stroke),
+            catalog,
+        )
+        result["font_substitutions"] = scene.get("font_substitutions", [])
+        if result["font_substitutions"]:
+            result.setdefault("warnings", []).append(
+                f"Explicit font resolution affected {len(result['font_substitutions'])} characters; "
+                "see font_substitutions for source faces and replacement details."
+            )
+        replaced = {item["text_id"] for item in result["font_substitutions"]}
+        for text in result["texts"]:
+            if text["id"] in replaced:
+                text["intentional_change"] = True
+        atomic_bytes(folder / "typography.json", json.dumps(result).encode())
+        if scientific and panel["layout_config"]:
+            audit.run(
+                "layout_optimizer",
+                optimize_scene,
+                target,
+                scene,
+                result,
+                single_data,
+                LayoutConfig(**panel["layout_config"]),
+            )
+        result["stage_audit"] = audit.report
+        scale_formatted_panel(target, result, panel["width_pt"] / reference_width)
+        atomic_bytes(report, json.dumps(result).encode())
+        seal(folder / "manifest.json", [report, target])
+        return target, result
+
+    @cache_consumer
+    def export_ai(self, output):
+        """Merge SVG scenes and regenerate all native resources with one writer call."""
+        self.validate()
+        output = Path(output).resolve()
+        if output.suffix.lower() != ".ai":
+            raise ValueError("Native output must end in .ai")
+        runtime = NativeRuntime()
+        families = {p["typography_config"].get("font_family") for p in self.project["panels"]}
+        families.update(s.get("font_family") for s in self.project["shapes"])
+        families.update(p.get("font_resolution", {}).get("family") for p in self.project["panels"])
+        for family in families - {None, ""}:
+            for font in NativeRuntime(font=family).fonts:
+                if font not in runtime.fonts:
+                    runtime.fonts.append(font)
+        folder = Path(tempfile.mkdtemp(prefix="export-", dir=self.workspace))
+        w, h = [self.project["artboard"][k] for k in ("width_pt", "height_pt")]
+        root = etree.Element(
+            f"{{{SVG}}}svg",
+            nsmap={None: SVG, "inkscape": INKSCAPE},
+            width=f"{w}pt",
+            height=f"{h}pt",
+            viewBox=f"0 0 {w * PX} {h * PX}",
+        )
+        reports, expected = [], 0
+        prepared = {}
+        combined = dict(texts=[], layout=dict(original_text_overlaps=[]), final_size_pt=[w, h])
+        for index, panel in enumerate(sorted(self.project["panels"], key=lambda p: p["z_index"])):
+            if not panel["visible"]:
+                continue
+            try:
+                identity = json.dumps(
+                    {
+                        k: v
+                        for k, v in panel.items()
+                        if k
+                        not in {"id", "x_pt", "y_pt", "rotation_deg", "z_index", "name", "locked", "visible"}
+                    },
+                    sort_keys=True,
+                )
+                if identity not in prepared:
+                    prepared[identity] = self.prepare_panel(panel, runtime)
+                geometry, result = prepared[identity]
+            except Exception as exc:
+                source = self.project["sources"][panel["source_id"]]
+                error = ValueError(f"{panel['name']} ({source['name']}, page {source['page']}): {exc}")
+                error.issues = getattr(exc, "issues", [])
+                error.quality_status = getattr(exc, "quality_status", "FAILED")
+                raise error from exc
+            actual_w, actual_h = result["final_size_pt"]
+            if abs(panel["height_pt"] - actual_h) > 0.05:
+                raise ValueError(
+                    f"{panel['name']}: height must be reconciled to {actual_h / MM:.4f} mm before export"
+                )
+            prefix = f"panel{index}_"
+            source = namespace_svg(etree.parse(str(geometry)).getroot(), prefix, prefix + "scope")
+            group = etree.SubElement(root, f"{{{SVG}}}g", id=prefix + "scope")
+            group.set(f"{{{INKSCAPE}}}groupmode", "layer")
+            group.set(f"{{{INKSCAPE}}}label", panel["name"])
+            group.set(
+                "transform",
+                f"translate({panel['x_pt'] * PX},{panel['y_pt'] * PX}) rotate({panel['rotation_deg']})",
+            )
+            # Preserve page clipping; cleanup removes it only when provably redundant.
+            defs = etree.SubElement(group, f"{{{SVG}}}defs")
+            clip = etree.SubElement(defs, f"{{{SVG}}}clipPath", id=prefix + "viewport")
+            etree.SubElement(clip, f"{{{SVG}}}rect", width=str(actual_w * PX), height=str(actual_h * PX))
+            body = etree.SubElement(group, f"{{{SVG}}}g", attrib={"clip-path": f"url(#{prefix}viewport)"})
+            for child in source:
+                if isinstance(child.tag, str) and etree.QName(child).localname not in (
+                    "metadata",
+                    "namedview",
+                ):
+                    body.append(child)
+            expected += len(result["texts"])
+            reports.append(dict(id=panel["id"], name=panel["name"], result=result))
+            angle = math.radians(panel["rotation_deg"])
+            for original in result["texts"]:
+                text = copy.deepcopy(original)
+                text["id"] = prefix + text["id"]
+                for key in ("expected_origins_pt", "original_scaled_origins_pt"):
+                    text[key] = [
+                        [
+                            panel["x_pt"] + x * math.cos(angle) - y * math.sin(angle),
+                            panel["y_pt"] + x * math.sin(angle) + y * math.cos(angle),
+                        ]
+                        for x, y in text[key]
+                    ]
+                combined["texts"].append(text)
+        auxiliary_layers = {}
+        catalog = FontCatalog(runtime.fonts, audit_cache=self.workspace / "cache")
+        for shape in self.project["shapes"]:
+            if shape.get("visible", True):
+                name = "Panel labels" if shape.get("panel_id") else "Annotations"
+                if name not in auxiliary_layers:
+                    layer = etree.SubElement(root, f"{{{SVG}}}g")
+                    layer.set(f"{{{INKSCAPE}}}groupmode", "layer")
+                    layer.set(f"{{{INKSCAPE}}}label", name)
+                    auxiliary_layers[name] = layer
+                expected += self._shape(auxiliary_layers[name], shape, catalog, combined)
+        svg = folder / "figure.svg"
+        svg.write_bytes(etree.tostring(root, xml_declaration=True, encoding="utf-8"))
+        candidate = folder / "figure.ai"
+        runtime.write(svg, candidate)
+        checks = native_check(candidate, expected)
+        with pymupdf.open(candidate) as doc:
+            if len(doc) != 1 or max(abs(doc[0].rect.width - w), abs(doc[0].rect.height - h)) > 0.01 * MM:
+                raise ValueError("Export artboard validation failed")
+            validate_export(doc[0], combined, catalog)
+            if not combined["glyph_validation"]["passed"]:
+                raise ValueError("Native export glyph displacement exceeds 0.05 pt")
+            preview_dpi = min(300, max(1, int(72 * math.sqrt(30_000_000 / (w * h)))))
+            doc[0].get_pixmap(dpi=preview_dpi).save(str(folder / "preview.png"))
+        report = dict(
+            native=checks,
+            panels=reports,
+            artboard=self.project["artboard"],
+            preview_dpi=preview_dpi,
+            adobe_runtime_required=False,
+            preview_only_rasterization=True,
+            expected_texts=combined["texts"],
+            glyph_validation=combined["glyph_validation"],
+        )
+        atomic_bytes(output, candidate.read_bytes())
+        atomic_bytes(output.with_suffix(".report.json"), json.dumps(report, indent=2).encode())
+        atomic_bytes(output.with_suffix(".png"), (folder / "preview.png").read_bytes())
+        return report
+
+    def _shape(self, root, shape, catalog, combined):
+        kind = shape["type"]
+        x, y = shape.get("x_pt", 0), shape.get("y_pt", 0)
+        bound = next((p for p in self.project["panels"] if p["id"] == shape.get("panel_id")), None)
+        if bound:
+            if not bound["visible"]:
+                return 0
+            x, y = x + bound["x_pt"], y + bound["y_pt"]
+        group = etree.SubElement(
+            root,
+            f"{{{SVG}}}g",
+            transform=f"translate({x * PX},{y * PX}) rotate({shape.get('rotation_deg', 0)})",
+        )
+        color = shape.get("color", "#000000")
+        if kind == "text":
+            family, size = shape.get("font_family", "Arial"), shape.get("font_size_pt", 8)
+            text = etree.SubElement(group, f"{{{SVG}}}text", x="0", y="0")
+            text.set("{http://www.w3.org/XML/1998/namespace}space", "preserve")
+            text.set(
+                "style",
+                f"font-family:{family};font-size:{size * PX}px;fill:{color};stroke:none;font-feature-settings:'kern' 0;font-variant-ligatures:none",
+            )
+            record = dict(
+                id=shape["id"],
+                text="",
+                fonts=[],
+                sizes_pt=[],
+                expected_origins_pt=[],
+                original_scaled_origins_pt=[],
+                intentional_change=True,
+            )
+            advance = 0
+            angle = math.radians(shape.get("rotation_deg", 0))
+            for part in shape.get("runs", [dict(text=shape.get("text", "A"))]):
+                style = (2 if part.get("style") == "italic" else 0) | (
+                    1 if part.get("weight") == "bold" else 0
+                )
+                faces = [
+                    (ps, f)
+                    for ps, f in catalog.fonts.items()
+                    if (f["name"].getDebugName(16) or f["name"].getDebugName(1)) == family
+                    and f["head"].macStyle & 3 == style
+                ]
+                if not faces:
+                    raise ValueError(f"Missing exact auxiliary text font: {family}, style {style}")
+                ps, face = faces[0]
+                span = etree.SubElement(text, f"{{{SVG}}}tspan")
+                span.text = part["text"]
+                run_size = part.get("font_size_pt", size)
+                shift = part.get("baseline_shift_pt", 0)
+                finite(run_size, "Run font size", True)
+                finite(shift, "Baseline shift")
+                span.set(
+                    "style",
+                    f"font-style:{part.get('style', 'normal')};font-weight:{part.get('weight', 'normal')};font-size:{run_size * PX}px;baseline-shift:{shift * PX}px",
+                )
+                for char in part["text"]:
+                    glyph = face.getBestCmap().get(ord(char))
+                    if glyph is None:
+                        raise ValueError(f"Missing character {char!r} in {ps}")
+                    record["text"] += char
+                    record["fonts"].append(ps)
+                    record["sizes_pt"].append(run_size)
+                    record["expected_origins_pt"].append(
+                        [
+                            x + advance * math.cos(angle) + shift * math.sin(angle),
+                            y + advance * math.sin(angle) - shift * math.cos(angle),
+                        ]
+                    )
+                    advance += face["hmtx"][glyph][0] / face["head"].unitsPerEm * run_size
+            record["original_scaled_origins_pt"] = copy.deepcopy(record["expected_origins_pt"])
+            combined["texts"].append(record)
+            return 1
+        w, h = shape.get("width_pt", 30) * PX, shape.get("height_pt", 20) * PX
+        if kind == "rectangle":
+            node = etree.SubElement(group, f"{{{SVG}}}rect", width=str(w), height=str(h))
+        elif kind == "ellipse":
+            node = etree.SubElement(
+                group, f"{{{SVG}}}ellipse", cx=str(w / 2), cy=str(h / 2), rx=str(w / 2), ry=str(h / 2)
+            )
+        elif kind in ("line", "arrow", "bracket"):
+            d = f"M0 0 L{w} {h}"
+            if kind == "arrow":
+                angle = math.atan2(h, w)
+                for offset in (-0.45, 0.45):
+                    d += f" M{w - 7 * math.cos(angle + offset)} {h - 7 * math.sin(angle + offset)} L{w} {h}"
+            if kind == "bracket":
+                d = f"M0 {h} L0 0 L{w} 0 L{w} {h}"
+            node = etree.SubElement(group, f"{{{SVG}}}path", d=d)
+        else:
+            raise ValueError(f"Unsupported auxiliary shape: {kind}")
+        node.set("style", f"fill:none;stroke:{color};stroke-width:{shape.get('stroke_width_pt', 0.5) * PX}")
+        return 0
+
+    @cache_consumer
+    @serialized_stage
+    def preview_panel(self, panel):
+        geometry, report = self.prepare_panel(panel)
+        png = geometry.with_suffix(".png")
+        manifest = png.with_suffix(".png.manifest.json")
+        if not valid(manifest, [png]):
+            runtime = NativeRuntime()
+            temporary = png.with_name("preview-" + uuid.uuid4().hex + ".png")
+            run(
+                [
+                    runtime.inkscape,
+                    str(geometry),
+                    "--export-type=png",
+                    "--export-dpi=150",
+                    "--export-filename=" + str(temporary),
+                ],
+                runtime.env,
+            )
+            temporary.replace(png)
+            seal(manifest, [png])
+        return png, report
+
+
+def scale_formatted_panel(target, result, factor):
+    """Scale an already formatted scene without reflowing its text or geometry."""
+    if abs(factor - 1) < 1e-12:
+        return
+    root = etree.parse(str(target)).getroot()
+    group = etree.Element(f"{{{SVG}}}g", transform=f"scale({factor:.15g})")
+    for child in list(root):
+        if isinstance(child.tag, str) and etree.QName(child).localname not in (
+            "defs",
+            "metadata",
+            "namedview",
+        ):
+            group.append(child)
+    root.append(group)
+
+    def multiply(value):
+        if isinstance(value, list):
+            return [multiply(v) for v in value]
+        if isinstance(value, (int, float)) and not isinstance(value, bool):
+            return value * factor
+        return value
+
+    def dimensions(value):
+        if isinstance(value, dict):
+            for key, item in value.items():
+                if key in ("configs", "original_size_pt", "original_body_size_pt"):
+                    continue
+                if key.endswith("_pt") or key in ("data_bounds", "text_bounds"):
+                    value[key] = multiply(item)
+                else:
+                    dimensions(item)
+        elif isinstance(value, list):
+            for item in value:
+                dimensions(item)
+
+    dimensions(result)
+    width, height = result["final_size_pt"]
+    root.set("width", f"{width}pt")
+    root.set("height", f"{height}pt")
+    root.set("viewBox", f"0 0 {width * PX} {height * PX}")
+    result["post_format_scale"] = factor
+    etree.ElementTree(root).write(str(target), encoding="utf-8", xml_declaration=True)

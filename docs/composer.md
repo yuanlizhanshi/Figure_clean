@@ -1,0 +1,101 @@
+# FigureClean Composer
+
+## English
+
+Composer is a local FastAPI and Fabric.js editor for arranging PDF panels on a physical artboard. The existing Streamlit Cleaner remains available. Install the package with Composer dependencies and launch from the configured FigureClean directory:
+
+```bash
+pip install -e '.[composer]'
+figureclean composer --port 8765
+# Equivalent: python -m figureclean.web.composer_server --port 8765
+```
+
+Open **http://127.0.0.1:8765**. Import PDFs into the resource library, then click or drag the desired pages onto the artboard. Clicking an already placed resource selects its latest visible instance; use **+ Insert** or drag again to create another independent copy. New instances start offset to reduce accidental stacking. Insertion and layer/resource selection return to the arrow tool. The active tool is highlighted; press **V** to leave Pan mode. Use **Alt-drag** to move a selected panel beneath overlapping panels. Drag, corner/edge resize, rotation and numeric millimeter fields change the canonical project. Resizing preserves aspect ratio; zoom only changes the display. Shift-click or marquee-select panels for alignment and batch formatting.
+
+The right inspector provides typography, minimum font size, stroke width and optional scientific layout with flexible height. Apply formatting to the selection or all panels. A layout failure is reported explicitly. Panel previews are regenerated asynchronously from the original scene; a stale response cannot overwrite a newer size/configuration. Scientific layout can change panel height, which is reflected on the canvas. Data-region alignment requires reliable detected regions; it never substitutes the PDF page box.
+
+Add bound A/B/C labels with **A₁**. Their physical font size stays fixed while a panel moves or resizes. Select a label to change its text, family and size, or unbind it. Select characters in the text field and use B/I/superscript/subscript controls for auxiliary rich text. Lines, arrows, rectangles, ellipses and brackets export as native vectors.
+
+**Save project** downloads a `.figureclean` ZIP containing the canonical JSON and copied original PDFs. **Open** restores it without external asset paths. The server also autosaves under `.figureclean-work/composer-web/`; the browser remembers the last local project ID. Back up project downloads: browser storage is not a portable backup. Undo/redo records transactions, not individual mouse moves. This local workspace persists until removed by its owner; it is not cloud storage.
+
+**Export AI** prepares each visible panel, namespaces SVG resource references, creates named panel layers, and calls the existing PROOF writer once. The result is a native AI with editable text and vectors. No canvas screenshot, Adobe runtime, fixed Adobe template or renamed PDF is used. A failed panel prevents download of a new export. Diagnostics accompany the successful AI. Original PDFs are never modified.
+
+### Python API
+
+```python
+from figureclean import FigureComposer
+
+fig = FigureComposer(width_mm=183, height_mm=250)
+panel = fig.add_pdf('correlation.pdf', name='Panel A',
+                    x_mm=5, y_mm=12, width_mm=96)
+fig.add_pdf('pca.pdf', name='Panel B', x_mm=107, y_mm=12, width_mm=71)
+fig.save_project('Figure1.figureclean')
+fig.export_ai('Figure1.ai')
+```
+
+Coordinates in `fig.project` are points (72/25.4 points/mm). Source page indices are one-based. For scientific reflow:
+
+```python
+fig.set_typography(font_family='Arial', min_font_size_pt=5)
+fig.optimize_panel_layouts()
+for panel in fig.project['panels']:
+    _, report = fig.prepare_panel(panel)
+    panel['width_pt'], panel['height_pt'] = report['final_size_pt']
+fig.export_ai('Figure1.ai')
+```
+
+Reconcile the reported height before export; the exporter rejects a mismatch rather than silently changing the requested layout. `FigureComposer.open_project(path)` restores saved projects. `PanelInstance` is the shared panel schema. Font discovery accepts exact PostScript names only; missing fonts or unsupported writer objects fail explicitly.
+
+### Current boundaries
+
+- This is a panel editor, not a Bézier-node editor. Corner and edge resizing preserve aspect ratio; unrestricted anisotropic stretching is not implemented.
+- Alignment supports page bounds and detected data left/X-axis alignment. Equal data-region width/height and automatic role reassignment are not yet exposed.
+- Pan scrolls the workspace. A horizontal physical ruler, grid, manual guides and edge/center snapping are available; Illustrator-style editable guide objects and a full dual ruler are not implemented.
+- Auxiliary rich text supports same-family regular/bold/italic and scripts; a full rich-text word processor is outside this version.
+- Preview resolution is cached per panel, not yet dynamically tiled by zoom. Final preview is 300 DPI. Original raster images remain raster; original vectors remain vectors.
+- Cleanup retains necessary or unsupported clipping. Some clipped strokes become equivalent vector fills, losing live stroke-width editing. It does not promise zero masks for arbitrary inputs.
+- Scientific layout retains the existing conservative detection limits. Unsupported layouts must be adjusted or left proportional, not silently simplified.
+- Development acceptance, measured errors and known differences are recorded in `composer-validation.md`.
+
+## 中文
+
+Composer 是基于 FastAPI 和 Fabric.js 的本地科研拼图编辑器，保留原来的 Streamlit Cleaner。安装并启动：
+
+```bash
+pip install -e '.[composer]'
+figureclean composer --port 8765
+```
+
+打开 **http://127.0.0.1:8765**。导入 PDF 后，点击或拖动资源库中的页面到画板。重复点击已放置的资源只选择已有实例；点 **+ Insert** 或再次拖入才新增副本，新副本默认错开放置。插入图形、选择资源或图层时自动切回箭头选择工具；工具有高亮，可按 **V** 退出手形平移模式。重叠图形可先在图层中选中，再按住 **Alt** 拖动。支持拖动、角点/边缘等比例缩放、旋转、精确毫米输入、Shift 多选、框选、对齐和批量设置。缩放显示比例不改变输出尺寸。
+
+右侧可设置字体、最小字号、描边和允许增高的科研布局优化。布局不可行会明确报错。后台始终从原始场景重新计算，过期请求不会覆盖新的参数；返回的新高度会同步到画布。数据区域对齐依赖可靠识别，不把 PDF 页面边框当作坐标轴。
+
+点击 **A₁** 添加绑定的 A/B/C 标签，标签字号不随 panel 缩放。可以独立修改、拖动、解除绑定；在文字输入框选择字符后，可设置粗体、斜体、上下标。线段、箭头、矩形、椭圆和括号输出为原生矢量。
+
+**Save project** 下载包含项目 JSON 和原始 PDF 副本的 `.figureclean` 文件；**Open** 可重新打开。后台在 `.figureclean-work/composer-web/` 自动保存，浏览器记住最近项目；请另外下载项目文件作为备份。本地工作目录由用户管理，不上传云端。撤销重做以操作为单位，一次拖动只有一条记录。
+
+**Export AI** 合并各 panel 的场景、重映射资源 ID、建立命名图层，再调用现有 PROOF 一次生成原生 AI。生产流程不调用 Adobe，不使用画布截图或固定 Adobe 模板。任一 panel 失败即停止本次导出。原始 PDF 不修改。
+
+Python API 与网页共享 pt 坐标模型，72/25.4 pt = 1 mm，页码从 1 开始。上方英文示例可直接使用。科研布局后必须采用 `prepare_panel` 返回的实际高度再导出，避免画布与输出不一致；缺少精确字体时明确报错。
+
+当前限制：不支持任意非等比例拉伸、贝塞尔节点编辑、数据区等宽等高、完整双标尺或按缩放等级分块预览；辅助富文本不是完整文字处理器。预览使用缓存，最终预览 300 DPI。保留原有栅格图像和必要/暂不支持的蒙版；部分裁剪描边会转换成可编辑矢量填充，不能再直接调整其描边宽度。复杂科研布局沿用现有保守检测边界。实际验收见 `composer-validation.md`。
+
+
+### Resizing and panel typography / 缩放与图内字体
+
+Drag a corner handle or enter W/H to resize the selected panel proportionally. Text, superscripts, subscripts and strokes scale together, including typography already applied. The formatting reference width is saved in the project; resizing does not repeat layout optimization at a different width. Right-side **Panel Typography → Apply selected** separately changes font family, size, minimum/maximum size, weight and color at the current width. Existing italic styles and script ratios remain preserved by the typography adapter. Apply all affects every panel.
+
+拖动角点或输入 W/H 可等比例改变所选子图尺寸。文字、上下标、线宽及已应用的字体设置一起缩放。项目保存字体调整时的参考宽度，后续整图缩放不会按新宽度重新优化内部布局。右侧 **Panel Typography → Apply selected** 单独设置当前宽度下的字体、字号、最小/最大字号、字重和颜色。字体适配器继续保留原有斜体及上下标比例；Apply all 应用于全部子图。
+
+
+### Visible selection lock / 选中框锁定状态
+
+The selected object's frame has a clickable 🔓 Unlocked / 🔒 Locked button. Locking prevents movement, resizing and rotation; unlocking restores transform controls. Delete and Backspace explicitly remove selected objects, including locked objects. Ctrl+Z restores deleted objects. Keyboard shortcuts do not delete objects while editing input fields.
+
+选中对象的边框上显示可点击的 🔓 Unlocked / 🔒 Locked 按钮。锁定后不能移动、缩放或旋转，解锁后恢复变换控制点。Delete 和 Backspace 明确删除所选对象，包括锁定对象；Ctrl+Z 可撤销。编辑输入框时不会触发对象删除。
+
+### Processing feedback / 处理状态
+
+Apply, AI export, PDF import, project opening/saving, preview generation and canvas redraw show a centered spinner with the current stage and elapsed time. Editing is blocked until outstanding work completes; errors restore controls and remain visible in the status bar. Layout optimization with a taller panel is enabled by default for new panels. Previously saved scientific panels retain an explicitly disabled layout setting.
+
+应用参数、AI 导出、PDF 导入、项目打开/保存、预览生成和画布重绘均显示居中转圈提示、当前步骤和等待时间。未完成的操作结束后才能继续编辑；失败后恢复控件，错误保留在状态栏。新子图默认开启允许增高的布局优化；已有科学格式子图保留之前明确关闭的布局设置。

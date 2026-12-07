@@ -10,18 +10,21 @@ import copy
 from dataclasses import asdict
 import hashlib
 import io
+import math
+import os
 from pathlib import Path
 import re
+import time
 
-from fontTools.pens.boundsPen import BoundsPen
-from fontTools.svgLib.path import parse_path
 from fontTools.ttLib import TTFont
 from lxml import etree
 from PIL import Image, ImageChops
 import pymupdf
 
 from .native_ai import match_logical_svg
+from ..text.font_index import ALIAS_CANDIDATES, GENERIC_FALLBACKS
 from ..text.glyph_parser import parse_glyphs
+from ..text.standard_fonts import normalize_basefont
 
 SVG = "http://www.w3.org/2000/svg"
 XLINK = "http://www.w3.org/1999/xlink"
@@ -43,44 +46,83 @@ def set_properties(node, **values):
     node.set("style", ";".join(f"{k}:{v}" for k, v in style.items()))
 
 
-class FontCatalog:
-    """Explicit font files only: a missing PostScript face is a hard error."""
+def font_family(font):
+    return font["name"].getDebugName(16) or font["name"].getDebugName(1)
 
-    def __init__(self, paths):
+
+def font_style(font):
+    return font["head"].macStyle & 3
+
+
+class FontCatalog:
+    """Explicit and discovered font files with per-character coverage checks."""
+
+    def __init__(self, paths, *, audit_cache=None):
+        from ..fonts import audited_font_metadata
+
         self.fonts, self.audit = {}, []
         for path in paths:
             path = Path(path)
-            font = TTFont(path)
-            ps = font["name"].getDebugName(6)
+            try:
+                data = path.read_bytes()
+                font = TTFont(io.BytesIO(data))
+            except (OSError, ValueError, KeyError):
+                continue
+            metadata = audited_font_metadata(font, path, data, audit_cache)
+            ps = metadata["postscript"]
+            if ps in self.fonts:
+                continue
             self.fonts[ps] = font
-            self.audit.append(
-                dict(
-                    postscript=ps,
-                    path=str(path),
-                    sha256=hashlib.sha256(path.read_bytes()).hexdigest(),
-                    version=font["name"].getDebugName(5),
-                    upem=font["head"].unitsPerEm,
-                    glyphs=font["maxp"].numGlyphs,
-                )
-            )
+            self.audit.append(metadata)
+
+    def _covers(self, key, characters):
+        cmap = self.fonts[key].getBestCmap() or {}
+        return all(ord(character) in cmap for character in characters if character)
+
+    def _keys(self, name):
+        normalized = normalize_basefont(name)
+        keys = [normalized]
+        keys.extend(ALIAS_CANDIDATES.get(normalized, ()))
+        keys.extend(ALIAS_CANDIDATES.get(name, ()))
+        keys.extend(GENERIC_FALLBACKS)
+        result = []
+        for key in keys:
+            if key in self.fonts and key not in result:
+                result.append(key)
+        return result
+
+    def find_face(self, name, characters, style=None):
+        """Return the first available face covering every character."""
+        characters = [character for character in characters if character]
+        for key in self._keys(name):
+            if style is not None and font_style(self.fonts[key]) != style:
+                continue
+            if self._covers(key, characters):
+                return key
+        return None
 
     def character(self, glyph):
-        font = self.fonts[glyph.font_name]
-        if len(glyph.unicode_text) != 1:
-            raise ValueError("One source character per shaped glyph is required by this adapter")
-        name = font.getBestCmap().get(ord(glyph.unicode_text))
-        if name is None:
+        characters = list(glyph.unicode_text or "")
+        if not characters:
+            raise ValueError("A source glyph must carry at least one character")
+        font = self.fonts.get(glyph.font_name)
+        if font is None:
+            raise KeyError(f"Missing original font: {glyph.font_name}")
+        cmap = font.getBestCmap() or {}
+        if any(ord(character) not in cmap for character in characters):
             raise ValueError(f"Missing {glyph.unicode_text!r} in {glyph.font_name}")
+        key = glyph.font_name
         # Use the full font cmap, never the PDF subset glyph index.
-        advance = font["hmtx"][name][0] / font["head"].unitsPerEm * glyph.font_size
-        family = font["name"].getDebugName(16) or font["name"].getDebugName(1)
+        names = [cmap[ord(character)] for character in characters]
+        advance = sum(font["hmtx"][name][0] for name in names) / font["head"].unitsPerEm * glyph.font_size
         flags = font["head"].macStyle
         return dict(
-            family=family,
+            family=font_family(font),
             italic=bool(flags & 2),
             bold=bool(flags & 1),
-            gid=font.getGlyphID(name),
+            gid=font.getGlyphID(names[0]),
             advance=advance,
+            face=key,
         )
 
 
@@ -100,21 +142,134 @@ def configured_text(obj, catalog, family=None, minimum=None, maximum=None):
         run.font_size = g.font_size
         run.baseline_shift *= ratio
         if family:
-            source = catalog.fonts.get(g.font_name)
+            source_key = g.font_name if g.font_name in catalog.fonts else catalog.find_face(
+                g.font_name, g.unicode_text
+            )
+            source = catalog.fonts.get(source_key)
             if source is None:
                 raise ValueError(f"Missing original font for style mapping: {g.font_name}")
-            style = source["head"].macStyle & 3
-            matches = [
+            style = font_style(source)
+            matches = sorted(
                 ps
                 for ps, f in catalog.fonts.items()
-                if (f["name"].getDebugName(16) or f["name"].getDebugName(1)).casefold() == family.casefold()
-                and f["head"].macStyle & 3 == style
-            ]
+                if font_family(f).casefold() == family.casefold() and font_style(f) == style
+            )
             if not matches:
                 raise ValueError(f"Missing exact font family/style: {family}, style={style}")
             g.font_name = matches[0]
             run.font_name = g.font_name
     return changed
+
+
+def resolve_missing_fonts(obj, catalog, family, styles, policy=None):
+    """Resolve only unavailable faces, checking every character before writing."""
+    from ..fonts import FontResolutionConfig
+
+    policy = (
+        FontResolutionConfig(**policy)
+        if policy
+        else FontResolutionConfig(
+            strategy="character_level_fallback" if family else "strict_original", family=family or "Arial"
+        )
+    )
+    family = policy.family
+    changed = copy.deepcopy(obj)
+    substitutions = []
+    for glyph, run in zip(changed.glyphs, changed.runs):
+        original = catalog.fonts.get(glyph.font_name)
+        covered = original is not None and all(
+            ord(char) in (original.getBestCmap() or {}) for char in glyph.unicode_text
+        )
+        if covered and policy.strategy != "user_selected_font":
+            continue
+        if policy.strategy == "strict_original":
+            raise ValueError(f"Missing exact original font: {glyph.font_name}")
+        if glyph.font_name not in styles:
+            raise ValueError(f"Missing PDF style evidence for font: {glyph.font_name}")
+        style = styles[glyph.font_name]
+        characters = [char for char in glyph.unicode_text if char]
+
+        def covers(face):
+            cmap = face.getBestCmap() or {}
+            return all(ord(char) in cmap for char in characters)
+
+        family_faces = sorted(
+            name
+            for name, face in catalog.fonts.items()
+            if font_family(face).casefold() == family.casefold() and font_style(face) == style and covers(face)
+        )
+        if policy.strategy == "user_selected_font":
+            candidates = family_faces
+        else:
+            alias_faces = [
+                name
+                for name in catalog._keys(glyph.font_name)
+                if font_style(catalog.fonts[name]) == style and covers(catalog.fonts[name])
+            ]
+            generic_faces = [
+                name
+                for name in GENERIC_FALLBACKS
+                if name in catalog.fonts
+                and font_style(catalog.fonts[name]) == style
+                and covers(catalog.fonts[name])
+            ]
+            candidates = []
+            for name in family_faces + alias_faces + generic_faces:
+                if name not in candidates:
+                    candidates.append(name)
+        if not candidates:
+            raise ValueError(f"No {family} face covers {glyph.unicode_text!r}, style={style}")
+        chosen = candidates[0]
+        face = catalog.fonts[chosen]
+        cmap = face.getBestCmap()
+        advance = sum(face["hmtx"][cmap[ord(char)]][0] for char in glyph.unicode_text)
+        advance = advance / face["head"].unitsPerEm * glyph.font_size
+        difference = None if glyph.advance_width is None else advance - glyph.advance_width
+        if policy.strategy == "metric_compatible_substitution" and (
+            difference is None or abs(difference) > policy.maximum_advance_difference_em * glyph.font_size
+        ):
+            raise ValueError(f"Font {chosen} has no verified compatible advance for {glyph.unicode_text!r}")
+        if chosen == glyph.font_name:
+            continue
+        substitutions.append(
+            dict(
+                source_font=glyph.font_name,
+                target_font=chosen,
+                glyph_id=glyph.id,
+                character=glyph.unicode_text,
+                reason=(
+                    "user-selected font"
+                    if policy.strategy == "user_selected_font"
+                    else "original face unavailable"
+                    if original is None
+                    else "original glyph unavailable"
+                ),
+                strategy=policy.strategy,
+                advance_difference_pt=difference,
+                target_glyph_ids=[face.getGlyphID(cmap[ord(char)]) for char in glyph.unicode_text],
+            )
+        )
+        glyph.font_name = run.font_name = chosen
+    return changed, substitutions
+
+
+def text_rgb(fill):
+    values = tuple(float(value) for value in fill)
+    if len(values) == 1:
+        return values * 3
+    if len(values) == 3:
+        return values
+    if len(values) == 4:
+        c, m, y, k = values
+        return ((1 - c) * (1 - k), (1 - m) * (1 - k), (1 - y) * (1 - k))
+    raise ValueError(f"Unsupported text color space with {len(values)} channels")
+
+
+def inferred_style(name):
+    lowered = str(name).casefold()
+    bold = any(token in lowered for token in ("bold", "black", "heavy", "semibold", "demi"))
+    italic = any(token in lowered for token in ("italic", "oblique"))
+    return int(bold) | (int(italic) << 1)
 
 
 def text_node(obj, catalog, reflow=False):
@@ -146,9 +301,7 @@ def text_node(obj, catalog, reflow=False):
             raise ValueError(f"Tracking out of writer range: {obj.id} character {i}")
         span = etree.SubElement(node, f"{{{SVG}}}tspan")
         span.text = g.unicode_text
-        color = g.fill if len(g.fill) == 3 else g.fill * 3
-        if len(color) != 3:
-            raise ValueError("Only explicit RGB/gray source text colors are accepted")
+        color = text_rgb(g.fill)
         set_properties(
             span,
             font_family=font["family"],
@@ -214,22 +367,38 @@ def fold_image_masks(root):
             for k, default in [("x", "0"), ("y", "0"), ("width", ""), ("height", "")]
         ):
             continue
-        if m.get("transform") or m.get("mask") or m.get("filter") or m.get("style"):
+        if m.get("transform") or m.get("mask") or m.get("filter"):
+            continue
+        mask_style = dict(
+            part.split(":", 1) for part in (m.get("style") or "").split(";") if ":" in part
+        )
+        if set(mask_style) - {"image-rendering"}:
             continue
         if any(
             mask.get(k, default) != image.get(k, default)
             for k, default in [("x", "0"), ("y", "0"), ("width", ""), ("height", "")]
         ):
             continue
-        rgb, gray = decode_image(image), decode_image(m)
-        if rgb.size != gray.size or gray.mode != "L":
+        gray = decode_image(m)
+        if gray.mode != "L":
+            continue
+        if gray.getextrema() == (255, 255):
+            del image.attrib["mask"]
+            changes.append(dict(id=image.get("id"), mask=mask.get("id"), kind="opaque_mask_dropped"))
+            if not root.xpath("//*[@mask=$ref]", ref=ref):
+                mask.getparent().remove(mask)
+            continue
+        rgb = decode_image(image)
+        if rgb.size != gray.size:
             continue
         rgba = rgb.convert("RGBA")
         before = rgba.tobytes()
         alpha = ImageChops.multiply(rgba.getchannel("A"), gray)
         rgba.putalpha(alpha)
         buf = io.BytesIO()
-        rgba.save(buf, format="PNG")
+        # PNG is lossless; a low compression level preserves pixels while
+        # avoiding minutes of zlib work on multi-megapixel poster rasters.
+        rgba.save(buf, format="PNG", compress_level=int(os.environ.get("FIGURECLEAN_PNG_COMPRESS", "1")))
         image.set(f"{{{XLINK}}}href", "data:image/png;base64," + base64.b64encode(buf.getvalue()).decode())
         del image.attrib["mask"]
         changes.append(
@@ -267,8 +436,15 @@ def split_paint_alpha(root):
         if p.get("paint-order", "normal") not in ("normal", "fill stroke markers") or p.get("filter"):
             continue
         ident = node.get("id", f"paint-{index}")
-        group = etree.Element(f"{{{SVG}}}g", id=ident + "-paint")
+        knockout = node.get("data-figureclean-pdf-knockout") == "true"
+        group = etree.Element(
+            f"{{{SVG}}}g",
+            id=ident + "-paint",
+            nsmap={"proof": "urn:x-proof:document:1"} if knockout else None,
+        )
         group.set("opacity", p.get("opacity", "1"))
+        if knockout:
+            group.set("{urn:x-proof:document:1}knockout", "on")
         for suffix, alpha in [("fill", fill), ("stroke", stroke)]:
             part = copy.deepcopy(node)
             part.set("id", ident + "-" + suffix)
@@ -281,7 +457,7 @@ def split_paint_alpha(root):
             )
             group.append(part)
         parent = node.getparent()
-        if float(p.get("opacity", 1)) == 1:
+        if float(p.get("opacity", 1)) == 1 and not knockout:
             # At unit opacity the wrapper has no compositing role.
             at = parent.index(node)
             parent.remove(node)
@@ -297,6 +473,7 @@ def split_paint_alpha(root):
                 stroke_alpha=stroke,
                 original=dict(node.attrib),
                 equivalent_order=["fill", "stroke"],
+                knockout=knockout,
             )
         )
     return changes
@@ -325,11 +502,21 @@ def remove_unoccluding_white_panels(root, scene):
             continue
         source = item.get("pdf_source")
         if source and re.fullmatch(r"scale\(1\.33333(?:,?\s*1\.33333)?\)", node.get("transform", "")):
-            if p.get("stroke", "none") != "none" and source.get("width") is None:
+            if (
+                p.get("stroke", "none") != "none"
+                and source.get("width") is None
+                and (
+                    prior
+                    or p.get("fill") != "#ffffff"
+                    or p.get("stroke") != "#ffffff"
+                    or source.get("seqno") != 0
+                    or source.get("fill") not in ([1, 1, 1], (1, 1, 1))
+                )
+            ):
                 # Unknown stroke extent must block background deletion, not be guessed.
                 prior.append(None)
                 continue
-            pad = source["width"] / 2 if p.get("stroke", "none") != "none" else 0
+            pad = (source["width"] or 0) / 2 if p.get("stroke", "none") != "none" else 0
             b = source["bounds"]
             bounds = (b[0] - pad, b[1] - pad, b[2] + pad, b[3] + pad)
             white = (
@@ -374,17 +561,62 @@ def adapt(
     remove_backgrounds=True,
     canvas_width=None,
     canvas_height=None,
+    fallback_font_family=None,
+    font_resolution=None,
+    timings=None,
 ):
+    timings = {} if timings is None else timings
+    started = time.perf_counter()
     doc = pymupdf.open(stream=pdf_bytes, filetype="pdf")
     if len(doc) != 1:
         raise ValueError("This experimental adapter requires one page")
     page = doc[0]
+    mark = time.perf_counter()
     glyphs = parse_glyphs(pdf_bytes)
+    timings["parse_glyphs"] = round(time.perf_counter() - mark, 4)
+    mark = time.perf_counter()
     objects, failures = match_logical_svg(logical_svg, glyphs)
-    if failures or sum(len(o.glyphs) for o in objects) != len(glyphs):
-        raise ValueError(f"Incomplete SI membership: {failures}")
+    timings["match_logical_svg"] = round(time.perf_counter() - mark, 4)
+    membership = [g.id for obj in objects for g in obj.glyphs]
+    used = set(membership)
+    unmatched = [
+        dict(id=g.id, text=g.unicode_text, origin=g.origin, font=g.font_name)
+        for g in glyphs
+        if g.id not in used
+    ]
+    if failures or unmatched or len(membership) != len(used):
+        details = dict(
+            failures=failures, unmatched=unmatched, duplicate_membership=len(membership) - len(used)
+        )
+        raise ValueError(f"Incomplete SI membership: {details}")
     root = etree.parse(str(logical_svg)).getroot()
+    mark = time.perf_counter()
     catalog = FontCatalog(font_paths)
+    timings["font_catalog"] = round(time.perf_counter() - mark, 4)
+    mark = time.perf_counter()
+    votes, style_conflicts = {}, {}
+    for block in page.get_text("dict", flags=pymupdf.TEXTFLAGS_DICT & ~pymupdf.TEXT_PRESERVE_IMAGES)[
+        "blocks"
+    ]:
+        for line in block.get("lines", []):
+            for span in line.get("spans", []):
+                style = int(bool(span["flags"] & 16)) | (int(bool(span["flags"] & 2)) << 1)
+                counts = votes.setdefault(span["font"], {})
+                counts[style] = counts.get(style, 0) + 1
+    styles = {name: max(counts, key=counts.get) for name, counts in votes.items()}
+    for name, counts in votes.items():
+        if len(counts) > 1:
+            style_conflicts[name] = dict(sorted(counts.items()))
+    font_style_inferred = {}
+    for obj in objects:
+        for glyph in obj.glyphs:
+            if glyph.font_name not in styles:
+                styles[glyph.font_name] = inferred_style(glyph.font_name)
+                font_style_inferred[glyph.font_name] = {
+                    "style": styles[glyph.font_name],
+                    "source": "font name heuristic",
+                }
+    timings["style_scan"] = round(time.perf_counter() - mark, 4)
     scene = dict(
         page_size=list(page.rect)[2:],
         source_pdf_sha256=hashlib.sha256(pdf_bytes).hexdigest(),
@@ -393,15 +625,49 @@ def adapt(
         texts=[],
         graphics=[],
         conversions=[],
+        font_substitutions=[],
+        font_style_conflicts=style_conflicts,
+        font_style_inferred=font_style_inferred,
+        text_policy="vector_outline" if not glyphs else "native_text",
     )
     by_id = {o.id: o for o in objects}
-    drawings = page.get_drawings()
+    mark = time.perf_counter()
+    drawings, transparency_groups = [], {}
+    for drawing in page.get_drawings(extended=True):
+        level = drawing.get("level", 0)
+        transparency_groups = {depth: group for depth, group in transparency_groups.items() if depth < level}
+        if drawing["type"] == "group":
+            transparency_groups[level] = drawing
+        elif drawing["type"] in ("f", "s", "fs"):
+            closest = transparency_groups[max(transparency_groups)] if transparency_groups else {}
+            drawing["atomic_knockout"] = drawing["type"] == "fs" and bool(closest.get("knockout"))
+            drawings.append(drawing)
     images = page.get_image_info(xrefs=True)
+    timings["drawings_images"] = round(time.perf_counter() - mark, 4)
+    # Spatial index: any drawing within the 0.002 pt match tolerance must share
+    # a bucket with the path bounds. A coarse cell keeps full-page backgrounds
+    # from exploding the index while preserving exact candidate semantics.
+    cell = 128.0
+    buckets = {}
+    for drawing_index, drawing in enumerate(drawings):
+        x0, y0, x1, y1 = drawing["rect"]
+        if x1 < x0:
+            x0, x1 = x1, x0
+        if y1 < y0:
+            y0, y1 = y1, y0
+        for cx in range(math.floor(x0 / cell), math.floor(x1 / cell) + 1):
+            for cy in range(math.floor(y0 / cell), math.floor(y1 / cell) + 1):
+                buckets.setdefault((cx, cy), []).append(drawing_index)
+    node_start = time.perf_counter()
     for z, node in enumerate(list(root)):
         ident = node.get("id")
         if node.tag == f"{{{SVG}}}text":
             obj = by_id[ident]
-            styled = configured_text(obj, catalog, font, min_font_size, max_font_size)
+            resolved, substitutions = resolve_missing_fonts(
+                obj, catalog, fallback_font_family, styles, font_resolution
+            )
+            scene["font_substitutions"].extend(dict(text_id=ident, **item) for item in substitutions)
+            styled = configured_text(resolved, catalog, font, min_font_size, max_font_size)
             edited = any(
                 a.font_name != b.font_name or a.font_size != b.font_size
                 for a, b in zip(obj.glyphs, styled.glyphs)
@@ -425,13 +691,36 @@ def adapt(
                 attributes={k: v for k, v in node.attrib.items() if not k.endswith("href")},
             )
             if node.tag == f"{{{SVG}}}path":
-                pen = BoundsPen(None)
-                parse_path(node.get("d"), pen)
-                if pen.bounds:
-                    distances = [max(abs(a - b) for a, b in zip(pen.bounds, d["rect"])) for d in drawings]
-                    index = min(range(len(distances)), key=distances.__getitem__)
-                    if distances[index] < 0.002:
+                from ..layout import svg_bounds
+
+                physical_bounds = svg_bounds(node)
+                if physical_bounds:
+                    x0, y0, x1, y1 = physical_bounds
+                    tolerance = 0.002
+                    cells = {
+                        (cx, cy)
+                        for cx in range(
+                            math.floor((min(x0, x1) - tolerance) / cell),
+                            math.floor((max(x0, x1) + tolerance) / cell) + 1,
+                        )
+                        for cy in range(
+                            math.floor((min(y0, y1) - tolerance) / cell),
+                            math.floor((max(y0, y1) + tolerance) / cell) + 1,
+                        )
+                    }
+                    candidates = set()
+                    for key in cells:
+                        candidates.update(buckets.get(key, ()))
+                    distances = [
+                        (max(abs(a - b) for a, b in zip(physical_bounds, drawings[i]["rect"])), i)
+                        for i in candidates
+                    ]
+                    matches = [(distance, i) for distance, i in distances if distance < tolerance]
+                    if len(matches) == 1:
+                        distance, index = matches[0]
                         d = drawings[index]
+                        if d["atomic_knockout"]:
+                            node.set("data-figureclean-pdf-knockout", "true")
                         item["pdf_source"] = dict(
                             drawing=index,
                             seqno=d["seqno"],
@@ -442,13 +731,48 @@ def adapt(
                             fill_opacity=d["fill_opacity"],
                             stroke_opacity=d["stroke_opacity"],
                             geometry=str(d["items"]),
-                            bbox_error=distances[index],
+                            bbox_error=distance,
+                            atomic_knockout=d["atomic_knockout"],
                         )
+                        # SVG import rounds RGB to eight-bit channels. Restore
+                        # source precision only for an unambiguous matching path
+                        # whose imported paint agrees within that quantization.
+                        from PIL import ImageColor
+
+                        for property_name, source_color in (("fill", d["fill"]), ("stroke", d["color"])):
+                            imported_color = properties(node).get(property_name, "none")
+                            if source_color is None or len(source_color) != 3:
+                                continue
+                            try:
+                                imported_rgb = ImageColor.getrgb(imported_color)
+                            except ValueError:
+                                continue
+                            if (
+                                len(imported_rgb) == 3
+                                and 1e-9
+                                < max(abs(a / 255 - b) for a, b in zip(imported_rgb, source_color))
+                                <= 1 / 255
+                            ):
+                                node.set(
+                                    "data-figureclean-" + property_name + "-rgb",
+                                    " ".join(f"{value:.12g}" for value in source_color),
+                                )
+                                scene["conversions"].append(
+                                    dict(
+                                        kind="source_rgb_precision_recorded",
+                                        id=ident,
+                                        paint=property_name,
+                                        source_drawing=index,
+                                    )
+                                )
             elif len(images) == 1:
                 item["pdf_source"] = {k: v for k, v in images[0].items() if k != "digest"}
             scene["graphics"].append(item)
+    timings["nodes"] = round(time.perf_counter() - node_start, 4)
+    mark = time.perf_counter()
     if remove_backgrounds:
         scene["conversions"] += remove_unoccluding_white_panels(root, scene)
+    timings["white_panels"] = round(time.perf_counter() - mark, 4)
     for node in root:
         # PDF import rounds this uniform scale to six digits. Restore the unit conversion.
         if re.fullmatch(r"scale\(1\.33333(?:,?\s*1\.33333)?\)", node.get("transform", "")):
@@ -456,8 +780,12 @@ def adapt(
     root.set("width", f"{page.rect.width:.12g}pt")
     root.set("height", f"{page.rect.height:.12g}pt")
     root.set("viewBox", f"0 0 {page.rect.width * PX:.15g} {page.rect.height * PX:.15g}")
+    mark = time.perf_counter()
     scene["conversions"] += fold_image_masks(root)
+    timings["fold_image_masks"] = round(time.perf_counter() - mark, 4)
+    mark = time.perf_counter()
     scene["conversions"] += split_paint_alpha(root)
+    timings["split_paint_alpha"] = round(time.perf_counter() - mark, 4)
     width, height = canvas_width or page.rect.width, canvas_height or page.rect.height
     if width < page.rect.width or height < page.rect.height:
         raise ValueError("Canvas must not be smaller than the original page; cropping is not supported")
@@ -465,6 +793,10 @@ def adapt(
     root.set("height", f"{height:.12g}pt")
     root.set("viewBox", f"0 0 {width * PX:.15g} {height * PX:.15g}")
     scene["output_page_size"] = [width, height]
+    mark = time.perf_counter()
     Path(output_svg).write_bytes(etree.tostring(root, xml_declaration=True, encoding="utf-8"))
+    timings["write_svg"] = round(time.perf_counter() - mark, 4)
     scene["output_svg_sha256"] = hashlib.sha256(Path(output_svg).read_bytes()).hexdigest()
+    timings["total"] = round(time.perf_counter() - started, 4)
+    scene["timings"] = timings
     return scene

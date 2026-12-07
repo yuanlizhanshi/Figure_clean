@@ -68,4 +68,29 @@ FigureClean 按 AGPL-3.0-or-later 分发。第三方软件保留各自的许可�
 | PROOF | `d822dc5dea265675a0fd5dec550e3e0dcd5988f0` | GPL-2.0-or-later | 外部原生 AI Writer；GPL 补丁及 COPYING 位于 patches/proof |
 | python-zstandard | 已安装软件包版本 | BSD-3-Clause | 解压生成的原生记录以进行验证 |
 
-Fontconfig、Inkscape 及 PROOF 的系统库保留其各自声明。项目不捆绑 Microsoft/Adobe 字体或专有软件。历史环境快照是本地归档材料，不属于公开分发内容。
+Fontconfig、Inkscape 及 PROOF 的系统库保留其各自声明。项目不捆绑 Microsoft/Adobe 字体程序或专有软件；仅随包分发 Adobe Core-14 AFM 度量文件，许可见下。历史环境快照是本地归档材料，不属于公开分发内容。
+
+### Adobe Core-14 AFM metrics
+
+`src/figureclean/text/afm/*.afm` and `README.txt` are the font metrics for the
+14 PostScript core fonts, downloaded from Adobe and redistributed under the
+terms in `README.txt`: they may be used, copied and distributed for any purpose
+without charge provided copyright notices and that readme are retained, and
+modifications are noted. The files are unmodified. They are metrics only, not
+font programs, and do not embed or redistribute any font software.
+
+`src/figureclean/text/afm/*.afm` 为 Adobe Core-14 PostScript 字体度量文件，按
+`README.txt` 中的许可随包分发：允许免费使用、复制与分发，但须保留版权声明与 readme，
+并注明修改。本项目未修改这些文件；它们只是度量数据，不包含字体程序。
+
+## Fabric.js — Composer browser canvas
+
+Fabric.js **7.4.0**, MIT, upstream commit `ce64f450bad811750cb5a75aa749fc1502c644be`.
+The unmodified npm browser bundle is distributed at
+`src/figureclean/web/composer_static/vendor/fabric.min.js`, with its MIT license
+in `vendor/FABRIC-LICENSE`. Used for panel selection, transforms, multiselection,
+zoom and browser previews; never used to rasterize the native AI export.
+Source: https://github.com/fabricjs/fabric.js
+
+Fabric.js **7.4.0**，MIT 许可证，上游提交同上。发行包内包含未经修改的浏览器构建及 MIT 许可证。
+用于 panel 选择、变换、多选、缩放和预览，不用于原生 AI 的栅格化导出。

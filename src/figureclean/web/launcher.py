@@ -1,26 +1,19 @@
-"""Launch the website from an installed wheel, without a source checkout."""
+"""Launch the interactive Composer from an installed package."""
 
-from pathlib import Path
 import importlib.util
-import subprocess
-import sys
+import logging
 
 
-def launch(address="127.0.0.1", port=8501):
-    if importlib.util.find_spec("streamlit") is None:
-        raise RuntimeError('Install the website with: pip install "figureclean[web]"')
-    return subprocess.call(
-        [
-            sys.executable,
-            "-m",
-            "streamlit",
-            "run",
-            str(Path(__file__).with_name("app.py")),
-            "--server.address",
-            address,
-            "--server.port",
-            str(port),
-            "--browser.gatherUsageStats",
-            "false",
-        ]
-    )
+def launch(address="127.0.0.1", port=8765):
+    """Serve Composer locally without starting the retired Streamlit UI."""
+    if address not in ("127.0.0.1", "localhost"):
+        raise ValueError("Composer currently supports local loopback addresses only")
+    for dependency in ("uvicorn", "fastapi", "multipart"):
+        if importlib.util.find_spec(dependency) is None:
+            raise RuntimeError('Install Composer with: pip install "figureclean[web]"')
+    import uvicorn
+    from .composer_server import app
+
+    logging.basicConfig(level=logging.INFO)
+    uvicorn.run(app, host=address, port=port)
+    return 0

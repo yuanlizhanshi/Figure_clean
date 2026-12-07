@@ -36,6 +36,7 @@ class Glyph:
     text_matrix: tuple | None = None
     text_state: dict = field(default_factory=dict)
     provenance_confidence: float = 0.0
+    unicode_source: str | None = None
 
 
 def source_glyphs(page):
@@ -126,19 +127,20 @@ def source_glyphs(page):
                     origin = point(transform, 0, state["Ts"])
                     advance = width / 1000 * state["size"] * state["Tz"] / 100
                     text = mapping.get(code)
-                    if text:
-                        found.append(
-                            dict(
-                                text=text,
-                                origin=origin,
-                                font=str(font.get("/BaseFont", "")).lstrip("/").split("+")[-1],
-                                advance=advance * math.hypot(transform[0], transform[1]),
-                                operator=index,
-                                scope=scope,
-                                encoded=raw[j : j + step].hex(),
-                                state=copy.copy(state),
-                            )
+                    # Keep unmapped source glyphs: a later position-based pass
+                    # can still recover provenance for CID fonts without ToUnicode.
+                    found.append(
+                        dict(
+                            text=text,
+                            origin=origin,
+                            font=str(font.get("/BaseFont", "")).lstrip("/").split("+")[-1],
+                            advance=advance * math.hypot(transform[0], transform[1]),
+                            operator=index,
+                            scope=scope,
+                            encoded=raw[j : j + step].hex(),
+                            state=copy.copy(state),
                         )
+                    )
                     shift = (
                         (
                             width / 1000 * state["size"]
@@ -154,15 +156,54 @@ def source_glyphs(page):
     return found
 
 
+def _nearest(candidates, origin, used):
+    """Closest unused source; ambiguous near-ties are rejected like before."""
+    best = second = None
+    for index, source in candidates:
+        if index in used:
+            continue
+        distance = math.dist(origin, source["position"])
+        if best is None or distance < best[0]:
+            second, best = best, (distance, index, source)
+        elif second is None or distance < second[0]:
+            second = (distance, index, source)
+    if best is None or best[0] >= 0.03:
+        return None
+    if second is not None and second[0] - best[0] <= 0.005:
+        return None
+    return best
+
+
+def _attach(glyph, source, confidence, unicode_source):
+    state = source["state"]
+    glyph.advance_width = source["advance"]
+    glyph.source_operator_id = source["operator"]
+    glyph.source_stream_id = source["scope"]
+    glyph.encoded_hex = source["encoded"]
+    glyph.resource_scope = source["scope"]
+    glyph.clip_context = state["clips"]
+    glyph.ctm = state["ctm"]
+    glyph.text_matrix = state["tm"]
+    glyph.text_state = {k: state[k] for k in ("size", "font", "Tc", "Tw", "Tz", "Ts", "TL")}
+    glyph.provenance_confidence = confidence
+    glyph.unicode_source = unicode_source
+
+
 def parse_glyphs(data):
     result = []
     with pymupdf.open(stream=data, filetype="pdf") as doc, pikepdf.open(io.BytesIO(data)) as pdf:
         for pi, page in enumerate(doc):
             sources = source_glyphs(pdf.pages[pi])
-            used = set()
-            for source in sources:
+            typed, untyped = {}, {}
+            for index, source in enumerate(sources):
                 # PyMuPDF texttrace uses unrotated page space.
                 source["position"] = tuple(pymupdf.Point(*source["origin"]) * page.transformation_matrix)
+                if source["text"] is None:
+                    untyped.setdefault(source["font"], []).append((index, source))
+                else:
+                    typed.setdefault((source["text"], source["font"]), []).append((index, source))
+            used = set()
+            pending = []
             for span in page.get_texttrace():
                 for char in span["chars"]:
                     g = Glyph(
@@ -179,29 +220,20 @@ def parse_glyphs(data):
                         span["opacity"],
                         span["seqno"],
                     )
-                    candidates = [
-                        (math.dist(g.origin, s["position"]), i, s)
-                        for i, s in enumerate(sources)
-                        if i not in used and s["text"] == g.unicode_text and s["font"] == g.font_name
-                    ]
-                    candidates.sort(key=lambda a: a[0])
-                    if (
-                        candidates
-                        and candidates[0][0] < 0.03
-                        and (len(candidates) == 1 or candidates[1][0] - candidates[0][0] > 0.005)
-                    ):
-                        _, i, s = candidates[0]
-                        used.add(i)
-                        st = s["state"]
-                        g.advance_width = s["advance"]
-                        g.source_operator_id = s["operator"]
-                        g.source_stream_id = s["scope"]
-                        g.encoded_hex = s["encoded"]
-                        g.resource_scope = s["scope"]
-                        g.clip_context = st["clips"]
-                        g.ctm = st["ctm"]
-                        g.text_matrix = st["tm"]
-                        g.text_state = {k: st[k] for k in ("size", "font", "Tc", "Tw", "Tz", "Ts", "TL")}
-                        g.provenance_confidence = 1.0
+                    match = _nearest(typed.get((g.unicode_text, g.font_name), ()), g.origin, used)
+                    if match:
+                        distance, index, source = match
+                        used.add(index)
+                        _attach(g, source, 1.0, "parsed")
+                    else:
+                        pending.append(g)
                     result.append(g)
+            # CID fonts without ToUnicode still have exact positions; recover
+            # paint/encoding provenance without inventing a Unicode mapping.
+            for g in pending:
+                match = _nearest(untyped.get(g.font_name, ()), g.origin, used)
+                if match:
+                    distance, index, source = match
+                    used.add(index)
+                    _attach(g, source, 0.5, "trace")
     return result

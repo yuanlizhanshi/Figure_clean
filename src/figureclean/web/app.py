@@ -18,12 +18,17 @@ def main():
     )
     st.caption("FIGURECLEAN / 科研图形整理")
     st.title("保留图形，理清结构。")
+    st.link_button("Open interactive Composer · 自由拼图", "http://127.0.0.1:8765")
     st.caption("上传 PDF，设置清理参数，预览并下载可编辑 AI。")
-    mode = st.radio("功能", ["PDF → AI", "PDF 拼图"], horizontal=True, label_visibility="collapsed")
+    mode = st.radio("功能", ["PDF → AI", "PDF 拼图", "尺寸与字体"], horizontal=True, label_visibility="collapsed")
     if mode == "PDF 拼图":
         from figureclean.web.compose_ui import render as render_compose
 
         render_compose()
+    elif mode == "尺寸与字体":
+        from figureclean.web.scaling_ui import render as render_scaling
+
+        render_scaling()
     else:
         render()
 

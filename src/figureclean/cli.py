@@ -9,10 +9,12 @@ from . import CleanConfig, FigureCleaner
 
 def main():
     parser = argparse.ArgumentParser(description="Local structural cleaning of scientific PDFs")
-    sub = parser.add_subparsers(dest="command", required=True)
-    web = sub.add_parser("web", help="Start the packaged local website")
+    sub = parser.add_subparsers(dest="command")
+    web = sub.add_parser("web", help="Start the interactive Composer (default)")
     web.add_argument("--host", default="127.0.0.1")
-    web.add_argument("--port", type=int, default=8501)
+    web.add_argument("--port", type=int, default=8765)
+    composer = sub.add_parser("composer", help="Start the interactive figure composer")
+    composer.add_argument("--port", type=int, default=8765)
     analyze = sub.add_parser("analyze")
     analyze.add_argument("input", type=Path)
     analyze.add_argument("--report", type=Path)
@@ -43,6 +45,28 @@ def main():
     native.add_argument("--pages", help="Comma-separated one-based page numbers; default all")
     native.add_argument("--font-file", action="append", help="Exact original font file; repeatable")
     native.add_argument("--font", help="Global font family, preserving bold/italic")
+    native.add_argument(
+        "--font-discovery",
+        choices=("auto", "off"),
+        default="auto",
+        help="Discover installed faces for original PDF fonts (default: auto)",
+    )
+    native.add_argument(
+        "--fallback-font",
+        help="Family for unavailable original fonts; 'none' restores strict original-font matching",
+    )
+    native.add_argument(
+        "--repair-resources",
+        choices=("auto", "off"),
+        default="auto",
+        help="Repair undefined Base-14 shorthand font aliases (default: auto)",
+    )
+    native.add_argument(
+        "--single-cleanup",
+        action=argparse.BooleanOptionalAction,
+        default=None,
+        help="Reuse the prepared cleanup instead of running it again before writing",
+    )
     native.add_argument("--min-font-size", type=float)
     native.add_argument("--max-font-size", type=float)
     native.add_argument("--log", type=Path, help="Persistent diagnostic log")
@@ -50,17 +74,38 @@ def main():
         native.add_argument("--" + flag, action=argparse.BooleanOptionalAction, default=True)
     native.add_argument("--canvas-width", type=float, help="Canvas width in pt, without scaling content")
     native.add_argument("--canvas-height", type=float, help="Canvas height in pt, without scaling content")
+    native.add_argument(
+        "--keep-stages", action="store_true", help="Keep per-page intermediate SVG/JSON artifacts next to the output"
+    )
     compose = sub.add_parser("compose-ai", help="Compose multiple PDF panels into one native AI artboard")
     compose.add_argument("--job", type=Path, required=True)
     compose.add_argument("--output", type=Path, required=True)
     compose.add_argument("--report", type=Path)
     compose.add_argument("--log", type=Path)
     compose.add_argument("--cache-dir", type=Path)
+    scaling = sub.add_parser("scale-ai", help="Scale a PDF page and normalize typography to native AI")
+    scaling.add_argument("input", type=Path)
+    scaling.add_argument("--output", type=Path, required=True)
+    scaling.add_argument(
+        "--config", type=Path, help="Reusable JSON with scale, typography and stroke sections"
+    )
+    scaling.add_argument("--width-mm", type=float)
+    scaling.add_argument("--page", type=int, default=1)
+    scaling.add_argument("--report", type=Path)
+    scaling.add_argument("--log", type=Path)
+    scaling.add_argument("--font-file", action="append")
     args = parser.parse_args()
-    if args.command == "export-ai":
+    if args.command in (None, "web", "composer"):
+        from .web.launcher import launch
+
+        launch(getattr(args, "host", "127.0.0.1"), getattr(args, "port", 8765))
+        return
+    if args.command in ("export-ai", "scale-ai"):
         log_path = args.log or Path("logs") / ("export-ai-" + uuid.uuid4().hex + ".log")
         log_path = log_path.resolve()
-        if log_path in {p.resolve() for p in (args.input, args.output, args.report) if p}:
+        if log_path in {
+            p.resolve() for p in (args.input, args.output, args.report, getattr(args, "config", None)) if p
+        }:
             parser.exit(1, "Log must not overwrite input, output or report\n")
         log_path.parent.mkdir(parents=True, exist_ok=True)
         logging.basicConfig(
@@ -71,6 +116,28 @@ def main():
         )
         print(f"Log: {log_path}", flush=True)
     try:
+        if args.command == "scale-ai":
+            from .scaling import scale_ai
+
+            config = json.loads(args.config.read_text(encoding="utf-8")) if args.config else {}
+            if set(config) - {"scale", "typography", "stroke", "cleanup", "layout"}:
+                raise ValueError("Unknown scaling configuration section")
+            if args.config and args.config.resolve() in {
+                p.resolve() for p in (args.output, args.report, log_path) if p
+            }:
+                raise ValueError("Output must not overwrite the preset")
+            if args.width_mm is not None:
+                config.setdefault("scale", {})["target_width_mm"] = args.width_mm
+            scale_ai(
+                args.input,
+                args.output,
+                **config,
+                page=args.page,
+                report=args.report,
+                font_files=args.font_file,
+            )
+            print(f"{args.input} -> {args.output}")
+            return
         if args.command == "compose-ai":
             from .compose import compose_ai
 
@@ -99,10 +166,6 @@ def main():
             compose_ai(inputs, args.output, job.get("config"), report=args.report, cache_dir=args.cache_dir)
             print(f"{len(inputs)} PDFs -> {args.output}")
             return
-        if args.command == "web":
-            from .web.launcher import launch
-
-            raise SystemExit(launch(args.host, args.port))
         if args.command == "export-ai":
             from .backends.proof_export import export_ai
 
@@ -120,6 +183,11 @@ def main():
                 min_font_size=args.min_font_size,
                 max_font_size=args.max_font_size,
                 pages=list(map(int, args.pages.split(","))) if args.pages else None,
+                keep_stages=args.keep_stages,
+                font_discovery=args.font_discovery,
+                fallback_font=args.fallback_font,
+                repair_resources=args.repair_resources,
+                single_cleanup=args.single_cleanup,
             )
             print(f"{args.input} -> {args.output}")
             return

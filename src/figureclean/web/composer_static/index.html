@@ -1,0 +1,226 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width,initial-scale=1" />
+    <title>FigureClean · Composer</title>
+    <link rel="stylesheet" href="/static/editor.css" />
+  </head>
+  <body>
+    <header>
+      <strong>FigureClean <span>COMPOSER</span></strong
+      ><button id="new">New</button><button id="open">Open</button
+      ><button id="save">Save project</button
+      ><button id="import">＋ Import PDF</button><i></i
+      ><button id="undo" title="Ctrl+Z">↶</button
+      ><button id="redo" title="Ctrl+Shift+Z">↷</button
+      ><select id="zoom">
+        <option value="0.5">50%</option>
+        <option value="1">100%</option>
+        <option value="1.5" selected>150%</option>
+        <option value="2">200%</option>
+        <option value="3">300%</option></select
+      ><label><input type="checkbox" id="snap" checked /> Snap</label
+      ><button id="logs">Logs</button
+      ><button id="export" class="primary">Export AI ↗</button>
+    </header>
+    <input type="file" id="pdf-input" accept=".pdf" multiple hidden /><input
+      type="file"
+      id="project-input"
+      accept=".figureclean"
+      hidden
+    />
+    <main>
+      <nav id="tools">
+        <button data-tool="select" title="Select (V)">↖</button
+        ><button data-tool="pan" title="Pan · press V to return to selection">
+          ✋</button
+        ><button data-shape="text" title="Text">T</button
+        ><button id="labels" title="Add bound panel labels">A₁</button
+        ><button data-shape="rectangle" title="Rectangle">▭</button
+        ><button data-shape="ellipse" title="Ellipse">◯</button
+        ><button data-shape="line" title="Line">╱</button
+        ><button data-shape="arrow" title="Arrow">↗</button
+        ><button data-shape="bracket" title="Bracket">⊓</button>
+      </nav>
+      <aside id="assets">
+        <h2>RESOURCE LIBRARY</h2>
+        <p class="muted">
+          Click a page to insert or select it. Drag onto the artboard, or use +
+          Insert for another copy.
+        </p>
+        <div id="asset-list"></div>
+        <div class="empty" id="empty">
+          Drop PDFs here<br /><small>Original vectors stay editable</small>
+        </div>
+      </aside>
+      <section id="workspace">
+        <div id="ruler">mm · physical coordinates</div>
+        <div id="stage"><canvas id="canvas"></canvas></div>
+      </section>
+      <aside id="properties">
+        <h2>ARTBOARD</h2>
+        <div class="fields">
+          <label
+            >Width · mm<input
+              id="art-w"
+              type="number"
+              value="183"
+              min="1" /></label
+          ><label
+            >Height · mm<input id="art-h" type="number" value="210" min="1"
+          /></label>
+        </div>
+        <label
+          >Margin · mm<input
+            id="art-margin"
+            type="number"
+            value="5"
+            min="0"
+            step=".5"
+        /></label>
+        <select id="preset">
+          <option value="183">183 mm · journal spread</option>
+          <option>180</option>
+          <option>170</option>
+          <option>90</option>
+          <option>89</option>
+          <option>85</option>
+        </select>
+        <div class="row">
+          <button id="fit-board">Fit board</button
+          ><button id="fit-art">Fit artwork</button>
+        </div>
+        <div class="row">
+          <label><input id="grid" type="checkbox" /> Grid</label
+          ><button id="guide">＋ Guide</button>
+        </div>
+        <h2>TRANSFORM <span id="selection-name">No selection</span></h2>
+        <div class="fields">
+          <label>X · mm<input id="x" type="number" step=".1" /></label
+          ><label>Y · mm<input id="y" type="number" step=".1" /></label
+          ><label>W · mm<input id="w" type="number" min=".1" step=".1" /></label
+          ><label>H · mm<input id="h" type="number" min=".1" step=".1" /></label
+          ><label
+            >Rotation · °<input id="rotation" type="number" step="1" /></label
+          ><label
+            ><input type="checkbox" checked disabled /> Preserve ratio</label
+          >
+        </div>
+        <div class="row">
+          <button id="duplicate">Duplicate</button
+          ><button id="delete">Delete</button>
+        </div>
+        <div class="row">
+          <button id="lock">Lock / unlock</button
+          ><button id="hide">Hide / show</button>
+        </div>
+        <h2>PANEL TYPOGRAPHY</h2>
+        <p>Drag a corner or edit W / H to scale the entire panel proportionally, including text and strokes. Apply settings below to change internal typography.</p>
+        <label
+          >Scaling mode<select id="mode">
+            <option value="proportional">Proportional</option>
+            <option value="scientific">Scientific</option>
+          </select></label
+        ><label
+          >Font family<input id="font" placeholder="Original fonts"
+        /></label>
+        <div class="fields">
+          <label
+            >Font mode<select id="font-mode">
+              <option value="preserve">Preserve size</option>
+              <option value="target">Fixed size</option>
+              <option value="proportional">Proportional</option>
+              <option value="preset">Publication preset</option>
+            </select></label
+          ><label
+            >Size · pt<input
+              id="font-size"
+              type="number"
+              min="1"
+              value="8" /></label
+          ><label
+            >Minimum · pt<input
+              id="font-min"
+              type="number"
+              min="1"
+              placeholder="Unchanged" /></label
+          ><label
+            >Maximum · pt<input id="font-max" type="number" min="1" placeholder="Unchanged" /></label><label>Weight<select id="font-weight"><option value="">Original</option><option value="normal">Regular</option><option value="bold">Bold</option></select></label><label
+            >Stroke · pt<input
+              id="stroke"
+              type="number"
+              min=".01"
+              step=".1"
+              placeholder="Proportional"
+          /></label>
+        </div>
+        <label
+          ><input id="apply-color" type="checkbox" /> Override text color<input
+            id="color"
+            type="color"
+            value="#000000" /></label
+        ><label
+          ><input id="optimize" type="checkbox" checked /> Optimize layout · allow
+          taller panel</label
+        >
+        <div class="row">
+          <button id="apply">Apply selected</button
+          ><button id="apply-all">Apply all</button>
+        </div>
+        <h2>TEXT / LABEL</h2>
+        <input id="label-text" placeholder="Selected label text" />
+        <div class="row">
+          <button data-text-style="bold">B</button
+          ><button data-text-style="italic">I</button
+          ><button data-text-style="super">x²</button
+          ><button data-text-style="sub">x₂</button>
+        </div>
+        <small>Select characters in the text field, then apply a style.</small>
+        <div class="row">
+          <button id="label-edit">Update text</button
+          ><button id="unbind">Unbind</button>
+        </div>
+        <h2>ALIGN / DISTRIBUTE</h2>
+        <div class="align">
+          <button data-align="left">Left</button
+          ><button data-align="center-x">Center X</button
+          ><button data-align="right">Right</button
+          ><button data-align="top">Top</button
+          ><button data-align="center-y">Center Y</button
+          ><button data-align="bottom">Bottom</button
+          ><button data-align="dist-x">Distribute X</button
+          ><button data-align="dist-y">Distribute Y</button
+          ><button data-align="width">Equal W</button
+          ><button data-align="height">Equal H</button
+          ><button data-align="data-left">Data left</button
+          ><button data-align="data-bottom">X axes</button>
+        </div>
+        <h2>LAYERS</h2>
+        <div class="row">
+          <button id="front">To front</button><button id="back">To back</button>
+        </div>
+        <div id="layers"></div>
+      </aside>
+    </main>
+    <footer>
+      <span id="status">Ready</span><span id="metrics">183 × 210 mm</span>
+    </footer>
+    <dialog id="result">
+      <h2>Native AI export</h2>
+      <div id="result-body"></div>
+      <button onclick="this.closest('dialog').close()">Close</button>
+    </dialog>
+    <dialog id="operation-error"><h2>Operation failed</h2><p id="operation-error-message" style="white-space:pre-wrap"></p><p>The previous preview remains visible. The failed changes have not been applied. Resolve this error and retry before exporting.</p><button onclick="this.closest('dialog').close()">Close</button></dialog>
+    <div id="work-overlay" hidden role="status" aria-live="polite">
+      <div class="work-card"><span class="work-spinner" aria-hidden="true"></span>
+        <strong id="work-message">Processing…</strong>
+        <span id="work-elapsed">Please wait</span>
+        <small>Controls will be available when processing finishes.</small>
+        <button id="cancel-work" hidden>Cancel processing</button>
+      </div>
+    </div>
+    <script src="/static/vendor/fabric.min.js"></script>
+    <script src="/static/editor.js"></script>
+  </body>
+</html>

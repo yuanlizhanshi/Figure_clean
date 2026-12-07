@@ -12,6 +12,10 @@ License: GPL-2.0-or-later; see COPYING.
   30.0.0 using synthetic text controls, without production Adobe calls.
 - `poppler26-build.patch`: separate compile compatibility changes for the tested
   Poppler 26 build. Apply only in the matching build environment.
+- `pdf-knockout-groups.patch`: preserves the existing `proof:knockout` native
+  group attribute in the CapyPDF preview. Prevents transparent fill/stroke pairs
+  from acquiring a darker overlap solely in the PDF representation. Synthetic
+  tests inspect group properties and compare interior fill/stroke pixels.
 
 These are modifications to PROOF, not an independently invented AI writer. The
 Python wheel contains neither PROOF binaries nor donor/template editing objects.
@@ -28,5 +32,6 @@ Python wheel contains neither PROOF binaries nor donor/template editing objects.
 
 - `native-text-glyph-cache.patch`：原生文字兼容性所需的动态 shaping 字形缓存补丁。修改 `ai-native-writer-text.cpp`，遇到不支持的字符簇时拒绝处理，不编造字形 ID。使用合成文字对照在 Illustrator 30.0.0 上开发验证，生产流程不调用 Adobe。
 - `poppler26-build.patch`：为已测试的 Poppler 26 构建提供独立编译兼容修复，仅在匹配的构建环境应用。
+- `pdf-knockout-groups.patch`：让 CapyPDF 预览保留已有的 `proof:knockout` 原生分组属性，避免透明填充与描边仅在 PDF 表示中产生额外的深色重叠。合成回归测试检查分组属性，并比较填充与描边内部像素。
 
 这些是对 PROOF 的修改，不是独立发明的 AI Writer。Python wheel 不包含 PROOF 二进制或来自参考文件、模板的编辑对象。补丁上下文和上游注释保持原文，避免破坏补丁应用；本说明提供中文解释。

@@ -9,15 +9,17 @@ description = "Conservative, validated structural cleaning of scientific PDFs"
 readme = "README.md"
 requires-python = ">=3.11"
 license = "AGPL-3.0-or-later"
-dependencies = ["pikepdf>=9", "zstandard>=0.23", "PyMuPDF>=1.24.4,<1.29", "fonttools>=4.50", "lxml>=5", "tinycss2>=1.2", "numpy>=1.26", "scipy>=1.11", "Pillow>=10", "scikit-image>=0.23"]
+dependencies = ["pikepdf>=9", "zstandard>=0.23", "PyMuPDF>=1.24.4,<1.29", "fonttools>=4.50", "lxml>=5", "tinycss2>=1.2", "numpy>=1.26", "scipy>=1.11", "Pillow>=10", "scikit-image>=0.23", "kiwisolver>=1.4", "shapely>=2,<3"]
 
 [project.optional-dependencies]
-web = ["streamlit>=1.56", "pandas>=2"]
+web = ["fastapi>=0.115", "uvicorn>=0.30", "python-multipart>=0.0.18"]
+composer = ["fastapi>=0.115", "uvicorn>=0.30", "python-multipart>=0.0.18"]
 native = ["cssselect>=1.2", "tinycss2>=1.2"]
 dev = ["pytest>=8", "matplotlib>=3.8", "playwright>=1.49", "ruff>=0.9", "build>=1.2"]
 
 [project.scripts]
 figureclean = "figureclean.cli:main"
+figureclean-composer = "figureclean.web.composer_server:main"
 
 [tool.setuptools.packages.find]
 where = ["src"]
@@ -33,4 +35,10 @@ select = ["E4", "E7", "E9", "F"]
 
 
 [tool.setuptools.package-data]
-figureclean = ["text/*.json"]
+figureclean = [
+  "text/*.json",
+  "text/afm/*.afm",
+  "text/afm/README.txt",
+  "web/composer_static/*",
+  "web/composer_static/vendor/*",
+]

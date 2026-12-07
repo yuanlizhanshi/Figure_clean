@@ -1,0 +1,53 @@
+--- a/src/extension/internal/pdfoutput/build-drawing.h
++++ b/src/extension/internal/pdfoutput/build-drawing.h
+@@ -90,7 +90,7 @@
+ {
+ public:
+     /// @param isolate Whether what is in the group blends only inside it (see is_isolated()).
+-    GroupContext(Document &doc, Geom::OptRect const &clip, bool soft_mask = false, bool isolate = true);
++    GroupContext(Document &doc, Geom::OptRect const &clip, bool soft_mask = false, bool isolate = true, bool knockout = false);
+ 
+ private:
+ };
+--- a/src/extension/internal/pdfoutput/build-drawing.cpp
++++ b/src/extension/internal/pdfoutput/build-drawing.cpp
+@@ -111,7 +111,7 @@
+         || item->isFiltered();
+ }
+ 
+-GroupContext::GroupContext(Document &doc, Geom::OptRect const &clip, bool soft_mask, bool isolate)
++GroupContext::GroupContext(Document &doc, Geom::OptRect const &clip, bool soft_mask, bool isolate, bool knockout)
+     : DrawContext(doc,
+                   doc.generator().new_transparency_group_context(
+                       // CapyPDF is very strict about clipping regions being valid. We want to
+@@ -129,7 +129,7 @@
+         // Do groups have a color space?
+     }
+     props.set_I(isolate);
+-    props.set_K(false); // Do not knock out
++    props.set_K(knockout);
+     _ctx.set_transparency_group_properties(props);
+ }
+ 
+@@ -265,6 +265,7 @@
+             } else if (is<SPGroup>(child_item) && !is<SPAnchor>(child_item) && !is<SPSymbol>(child_item) &&
+                        !is<SPMarker>(child_item) && !mask_id && links.empty() && !is_isolated(child_item) &&
+                        !style_needs_group(child_item->style) &&
++                       !child_item->getAttribute("proof:knockout") &&
+                        !(cast<SPGroup>(child_item)->isLayer() && _open_ocgs > 0)) {
+                 // PROOF: a group with nothing of its own to apply (a layer, a plain or clipped group)
+                 // is drawn where it is, as Illustrator's pages draw one. A non-isolated transparency
+--- a/src/extension/internal/pdfoutput/build-document.cpp
++++ b/src/extension/internal/pdfoutput/build-document.cpp
+@@ -157,7 +157,10 @@
+     }
+ 
+     // Draw item on a group so a mask, blend-mode, used-by-clone or opacity can be applied to it globally.
+-    auto group_ctx = PdfBuilder::GroupContext(*this, *bbox, is_soft_mask, is_soft_mask || is_isolated(item));
++    // Native knockout semantics must also be reflected in the PDF preview.
++    auto const knockout = item->getAttribute("proof:knockout");
++    bool const knocks_out = knockout && std::string(knockout) == "on";
++    auto group_ctx = PdfBuilder::GroupContext(*this, *bbox, is_soft_mask, is_soft_mask || is_isolated(item), knocks_out);
+     group_ctx.set_matrix(tr);
+     group_ctx.paint_item(item, Geom::identity(), context_style);
+ 
