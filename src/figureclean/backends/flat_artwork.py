@@ -1,0 +1,304 @@
+"""Resolve export clipping into painted geometry and remove structural groups.
+
+Skia PathOps retains curves when intersecting fills and outlined strokes. Text
+is never outlined. Unsupported compositing is rejected rather than discarded.
+"""
+
+from copy import deepcopy
+from pathlib import Path
+import re
+import subprocess
+
+from fontTools.pens.svgPathPen import SVGPathPen
+from fontTools.svgLib.path import parse_path
+from lxml import etree
+import numpy as np
+import pathops
+
+from .native_cleanup import alpha_clip, clear_clip, matrix, world
+from .proof_geometry import SVG, properties, set_properties, fold_image_masks
+
+
+def inverse(m):
+    a, b, c, d, e, f = m
+    out = np.linalg.inv([[a, c, e], [b, d, f], [0, 0, 1]])
+    return tuple(out[i, j] for i, j in [(0, 0), (1, 0), (0, 1), (1, 1), (0, 2), (1, 2)])
+
+
+def geometry(node, rule="fill-rule"):
+    tag = etree.QName(node).localname
+    if tag == "path":
+        data = node.get("d", "")
+    elif tag == "rect" and not float(node.get("rx", 0)) and not float(node.get("ry", 0)):
+        x, y, w, h = (float(node.get(k, 0)) for k in ("x", "y", "width", "height"))
+        data = f"M{x},{y} h{w} v{h} h{-w} Z"
+    else:
+        raise ValueError(f"Cannot flatten clipped {tag}: {node.get('id')}")
+    result = pathops.Path()
+    parse_path(data, result.getPen())
+    if properties(node).get(rule) == "evenodd":
+        result.fillType = pathops.FillType.EVEN_ODD
+    return result
+
+
+def boolean(a, b, operation=pathops.PathOp.INTERSECTION):
+    a, b = pathops.Path(a), pathops.Path(b)
+    a.convertConicsToQuads(0.001)
+    b.convertConicsToQuads(0.001)
+    return pathops.op(a, b, operation)
+
+
+def svg_path(path):
+    pen = SVGPathPen(None)
+    path.draw(pen)
+    return pen.getCommands()
+
+
+def flatten_artwork(source, target, inkscape, env):
+    """Produce ungrouped artwork or fail without changing the source file."""
+    root = etree.parse(str(source)).getroot()
+    changes = fold_image_masks(root)
+    ids = {n.get("id"): n for n in root.iter() if n.get("id")}
+    if root.xpath('//*[local-name()="style"]'):
+        raise ValueError("Flat export requires resolved CSS styles")
+    probe_root = deepcopy(root)
+    for probe in probe_root.iter():
+        if isinstance(probe.tag, str):
+            clear_clip(probe)
+    query_path = Path(target).with_suffix(".unclipped-query.svg")
+    query_path.write_bytes(etree.tostring(probe_root))
+    try:
+        query = subprocess.run(
+            [inkscape, str(query_path), "--query-all"],
+            env=env,
+            capture_output=True,
+            text=True,
+            check=True,
+            timeout=180,
+        )
+    finally:
+        query_path.unlink(missing_ok=True)
+    bounds = {}
+    for row in query.stdout.splitlines():
+        parts = row.split(",")
+        if len(parts) == 5:
+            try:
+                x, y, w, h = map(float, parts[1:])
+                bounds[parts[0]] = (x, y, x + w, y + h)
+            except ValueError:
+                pass
+    output = []
+    group_count = 0
+    # Non-inherited compositing must not be pushed into overlapping children.
+    excluded = {
+        "id",
+        "style",
+        "transform",
+        "clip-path",
+        "mask",
+        "opacity",
+        "filter",
+        "mix-blend-mode",
+        "isolation",
+    }
+
+    def visit(node, inherited, clips):
+        nonlocal group_count
+        if not isinstance(node.tag, str):
+            return
+        tag = etree.QName(node).localname
+        if tag in {"defs", "metadata", "namedview", "title", "desc"}:
+            return
+        own = properties(node)
+        style = {
+            **inherited,
+            **{
+                k: v
+                for k, v in own.items()
+                if k not in excluded
+                and (
+                    k.startswith("font-")
+                    or k
+                    in {
+                        "fill",
+                        "fill-opacity",
+                        "fill-rule",
+                        "stroke",
+                        "stroke-width",
+                        "stroke-opacity",
+                        "stroke-linecap",
+                        "stroke-linejoin",
+                        "stroke-miterlimit",
+                        "stroke-dasharray",
+                        "stroke-dashoffset",
+                        "color",
+                        "display",
+                        "visibility",
+                        "text-anchor",
+                        "letter-spacing",
+                        "word-spacing",
+                    }
+                )
+            },
+        }
+        for key in ("mask", "filter"):
+            if own.get(key, "none") != "none":
+                raise ValueError(f"Cannot remove {key} without changing appearance: {node.get('id')}")
+        active = list(clips)
+        ref = own.get("clip-path", "none")
+        if ref != "none":
+            match = re.fullmatch(r"url\(#([^)]*)\)", ref)
+            clip = ids.get(match[1]) if match else None
+            if clip is None or clip.get("clipPathUnits", "userSpaceOnUse") != "userSpaceOnUse":
+                raise ValueError(f"Unsupported clip coordinates: {node.get('id')}")
+            shapes = []
+            for child in clip:
+                if properties(child).get("clip-path", "none") != "none":
+                    raise ValueError("Nested clip definitions need explicit resolution")
+                shapes.append(geometry(child, "clip-rule").transform(*matrix(child.get("transform"))))
+            if not shapes:
+                raise ValueError("Empty clip definition")
+            shape = shapes[0]
+            for other in shapes[1:]:
+                shape = boolean(shape, other, pathops.PathOp.UNION)
+            active.append(shape.transform(*matrix(clip.get("transform"))).transform(*world(node)))
+        if tag in {"g", "svg"}:
+            if own.get("{urn:x-proof:document:1}knockout", "off") != "off":
+                raise ValueError(f"Cannot flatten knockout group safely: {node.get('id')}")
+            if (
+                float(own.get("opacity", 1)) != 1
+                or own.get("mix-blend-mode", "normal") != "normal"
+                or own.get("isolation", "auto") != "auto"
+            ):
+                raise ValueError(
+                    f"Cannot flatten group compositing without changing appearance: {node.get('id')}"
+                )
+            group_count += tag == "g"
+            for child in node:
+                visit(child, style, active)
+            return
+        if tag not in {"path", "rect", "text", "image", "circle", "ellipse", "line", "polygon", "polyline"}:
+            raise ValueError(f"Unresolved artwork element: {tag}")
+        clone = deepcopy(node)
+        clone.set("transform", "matrix(" + " ".join(format(v, ".15g") for v in world(node)) + ")")
+        # Preserve inherited paint and text styles while keeping local geometry.
+        set_properties(clone, **{k: v for k, v in inherited.items() if k not in own})
+        clear_clip(clone)
+        for ancestor in [node, *node.iterancestors()]:
+            space = ancestor.get("{http://www.w3.org/XML/1998/namespace}space")
+            if space is not None:
+                clone.set("{http://www.w3.org/XML/1998/namespace}space", space)
+                break
+        region = None
+        for clip in active:
+            local = clip.transform(*inverse(world(node)))
+            region = local if region is None else boolean(region, local)
+        if region is None:
+            output.append(clone)
+            return
+        if tag == "text":
+            b = bounds.get(node.get("id"))
+            if b is None:
+                raise ValueError(f"Missing text bounds: {node.get('id')}")
+            rect = etree.Element(
+                f"{{{SVG}}}rect", x=str(b[0]), y=str(b[1]), width=str(b[2] - b[0]), height=str(b[3] - b[1])
+            )
+            probe = geometry(rect)
+            for clip in active:
+                outside = boolean(probe, clip, pathops.PathOp.DIFFERENCE)
+                if abs(outside.area) > 1e-4:
+                    raise ValueError(
+                        f"Partially clipped editable text cannot be released safely: {node.get('id')}"
+                    )
+            output.append(clone)
+            return
+        if tag == "image":
+            from shapely.geometry import box
+
+            left, top, right, bottom = region.bounds
+            rect = etree.Element(
+                f"{{{SVG}}}rect", x=str(left), y=str(top), width=str(right - left), height=str(bottom - top)
+            )
+            difference = boolean(region, geometry(rect), pathops.PathOp.XOR)
+            if abs(difference.area) > 1e-5 or alpha_clip(clone, box(left, top, right, bottom)) is None:
+                raise ValueError(f"Unsupported image crop: {node.get('id')}")
+            changes.append(dict(kind="image_clip_baked_into_alpha", id=node.get("id")))
+            output.append(clone)
+            return
+        path = geometry(clone)
+        paint = properties(clone)
+        if any(
+            paint.get(k, "none") != "none" for k in ("marker", "marker-start", "marker-mid", "marker-end")
+        ) or paint.get("paint-order", "normal") not in ("normal", "fill stroke markers"):
+            raise ValueError(f"Unsupported clipped paint ordering/markers: {node.get('id')}")
+        parts = []
+        if paint.get("fill", "black") != "none":
+            parts.append((path, paint.get("fill", "black"), paint.get("fill-opacity", "1"), "fill"))
+        if paint.get("stroke", "none") != "none":
+            stroke = pathops.Path(path)
+            dash = paint.get("stroke-dasharray", "none")
+            dash = None if dash == "none" else [float(v) for v in re.split(r"[ ,]+", dash.strip())]
+            stroke.stroke(
+                float(paint.get("stroke-width", "1").removesuffix("px")),
+                {
+                    "butt": pathops.LineCap.BUTT_CAP,
+                    "round": pathops.LineCap.ROUND_CAP,
+                    "square": pathops.LineCap.SQUARE_CAP,
+                }[paint.get("stroke-linecap", "butt")],
+                {
+                    "miter": pathops.LineJoin.MITER_JOIN,
+                    "round": pathops.LineJoin.ROUND_JOIN,
+                    "bevel": pathops.LineJoin.BEVEL_JOIN,
+                }[paint.get("stroke-linejoin", "miter")],
+                float(paint.get("stroke-miterlimit", 4)),
+                dash,
+                float(paint.get("stroke-dashoffset", 0)),
+            )
+            parts.append((stroke, paint["stroke"], paint.get("stroke-opacity", "1"), "stroke"))
+        if all(
+            abs(boolean(shape, region, pathops.PathOp.DIFFERENCE).area) < 1e-7 for shape, _, _, _ in parts
+        ):
+            output.append(clone)
+            return
+        if len(parts) > 1 and float(paint.get("opacity", 1)) != 1:
+            raise ValueError(f"Overlapping fill/stroke opacity needs compositing: {node.get('id')}")
+        for index, (shape, color, opacity, channel) in enumerate(parts):
+            clipped = boolean(shape, region)
+            if not list(clipped.segments):
+                continue
+            replacement = deepcopy(clone)
+            replacement.tag = f"{{{SVG}}}path"
+            replacement.set("d", svg_path(clipped))
+            if channel == "stroke":
+                replacement.attrib.pop("data-figureclean-fill-rgb", None)
+                if clone.get("data-figureclean-stroke-rgb"):
+                    replacement.set("data-figureclean-fill-rgb", clone.get("data-figureclean-stroke-rgb"))
+            if index:
+                replacement.set("id", node.get("id", "paint") + "__stroke")
+            set_properties(replacement, fill=color, fill_opacity=opacity, fill_rule="nonzero", stroke="none")
+            output.append(replacement)
+        changes.append(dict(kind="clip_resolved_to_vector_geometry", id=node.get("id")))
+
+    visit(root, {}, [])
+    for child in list(root):
+        root.remove(child)
+    # Resource definitions are retained; unused mask/clip definitions are not.
+    defs = etree.SubElement(root, f"{{{SVG}}}defs")
+    for node in ids.values():
+        if etree.QName(node).localname in {"linearGradient", "radialGradient", "pattern"} and not any(
+            etree.QName(a).localname in {"linearGradient", "radialGradient", "pattern"}
+            for a in node.iterancestors()
+        ):
+            defs.append(deepcopy(node))
+    root.extend(output)
+    root.attrib.pop("transform", None)
+    Path(target).write_bytes(etree.tostring(root, xml_declaration=True, encoding="UTF-8"))
+    return dict(
+        changes=changes,
+        flattened_groups=group_count,
+        remaining_clip_count=0,
+        remaining_group_count=0,
+        remaining_mask_count=0,
+        text_rasterized=False,
+        vector_rasterized=False,
+    )

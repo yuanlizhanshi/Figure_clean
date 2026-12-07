@@ -186,3 +186,19 @@ Text positions and fonts are unchanged; cropped scatter interiors were separatel
 1141 字符、10 张原始图像保留。150/300/600 DPI 全页 SSIM 分别为
 0.99483/0.99686/0.99820，描边与裁剪边缘的抗锯齿不是像素级完全一致；
 文字位置和字体不变，并另外检查了散点图内部区域。
+
+### Dual-axis titles between facets
+
+Vertical titles are attached to nearby, evidenced left/right axes before assigning inferred grid cells. This prevents a facet's right-axis title from becoming the next facet's left-axis title. Text inside a data region and ambiguous associations retain the existing ownership policy. Failure diagnostics distinguish a PDF's internal columns from Composer panels and record binding tick-spacing constraints. Fixed-width mode already permits height growth; it does not currently stagger tick labels into multiple rows.
+
+### 分面之间的双 Y 轴标题
+
+竖排标题先根据附近真实左右坐标轴的证据确定归属，再使用推断网格单元，避免把前一分面的右轴标题误算为后一分面的左轴标题。数据区域内部的文字及归属不明确的情况仍保留原有策略。失败报告区分 PDF 内部分列与 Composer 子图，并记录达到边界的刻度间距约束。固定宽度模式已经允许增高；当前不支持将坐标轴刻度自动错行排列。
+
+### Automatic spacing compaction
+
+When no minimum text gap is explicitly supplied, layout first tries 1.5 pt, then 1.0, 0.5 and 0.25 pt only after a linear-model conflict. The first collision-free solution is used. Width, font sizes, tick content and data aspect ratios are not relaxed. Explicit `min_text_gap_pt` remains a hard constraint. Reports record preferred and applied spacing under `spacing_adjustment`. Attempts are transactional: a failed attempt cannot alter the source SVG or caller's scene. Horizontal tick constraints use final font glyph ink bounds, including superscript tiers, rather than treating each label's entire bounding rectangle as painted.
+
+### 自动收紧留白
+
+未显式指定文字最小间距时，布局先尝试 1.5 pt；只有线性模型发生冲突才依次尝试 1.0、0.5、0.25 pt，并采用首个无文字碰撞的解。不会放宽宽度、字号、刻度内容或数据纵横比。显式设置的 `min_text_gap_pt` 仍是硬约束。报告通过 `spacing_adjustment` 记录首选和实际留白。各次尝试以事务方式执行，失败不会修改源 SVG 或调用方场景。横轴刻度使用最终字体的逐字形墨迹边界，包含上下标层次，不再把整个文字包围矩形都当成墨迹。

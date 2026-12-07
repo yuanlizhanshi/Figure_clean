@@ -89,6 +89,44 @@ def test_api_snapshot_rejects_source_escape(tmp_path):
         snapshot(fig, project)
 
 
+def test_label_whole_style_reaches_export_font(tmp_path):
+    from pathlib import Path
+
+    from lxml import etree
+
+    from figureclean.backends.proof_geometry import FontCatalog
+
+    faces = [
+        Path("/mnt/c/Windows/Fonts") / name
+        for name in ("arial.ttf", "arialbd.ttf", "ariali.ttf", "arialbi.ttf")
+    ]
+    if not all(face.is_file() for face in faces):
+        pytest.skip("Licensed Arial test fixture not installed")
+    fig = FigureComposer(183, 210, workspace=tmp_path / "work")
+    panel = fig.add_pdf(source(tmp_path))
+    shape = dict(
+        id="label",
+        type="text",
+        panel_id=panel["id"],
+        text="a",
+        x_pt=0,
+        y_pt=-5,
+        font_family="Arial",
+        font_size_pt=12,
+        font_weight="bold",
+        font_style="italic",
+        visible=True,
+    )
+    root = etree.Element("{http://www.w3.org/2000/svg}svg")
+    combined = {"texts": []}
+    assert fig._shape(root, shape, FontCatalog(faces), combined) == 1
+    span = root.find(".//{http://www.w3.org/2000/svg}tspan")
+    assert "font-style:italic" in span.get("style")
+    assert "font-weight:bold" in span.get("style")
+    assert "font-size:16.0px" in span.get("style")
+    assert combined["texts"][0]["fonts"] == ["Arial-BoldItalicMT"]
+
+
 def test_formatted_panel_resize_preserves_relative_geometry(tmp_path):
     from lxml import etree
     from figureclean.composer import scale_formatted_panel

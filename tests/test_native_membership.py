@@ -182,3 +182,34 @@ def test_si_position_mapping_rejects_ambiguous_or_distant_glyph():
     assert _position_group([character], [glyph, duplicate], set()) is None
     character["points_pt"] = [(1000, 1000)]
     assert _position_group([character], [glyph], set()) is None
+
+
+@pytest.mark.parametrize("rotated", [False, True])
+def test_log_base_fc_repair_preserves_glyph_membership_and_script(rotated):
+    from dataclasses import replace
+    from test_proof_geometry import logical
+    from figureclean.backends.native_ai import restore_log_fc_tokens
+
+    whole = logical("log2FC", [10, 10, 10, 7, 10, 10], [0, 0, 0, -2, 0, 0])
+    for glyph in whole.glyphs:
+        glyph.advance_width = 6.013
+        if rotated:
+            x, y = glyph.origin
+            glyph.origin = (y, -x)
+            glyph.direction = (0, -1)
+    parts = [
+        replace(
+            whole, id=name, text="".join(g.unicode_text for g in whole.glyphs[a:b]), glyphs=whole.glyphs[a:b]
+        )
+        for name, a, b in [("log", 0, 3), ("base", 3, 4), ("FC", 4, 6)]
+    ]
+    merged, repairs = restore_log_fc_tokens(parts, whole.glyphs)
+    assert len(merged) == 1 and len(repairs) == 1
+    assert merged[0].text == "log2FC"
+    assert merged[0].source_glyph_ids == list(range(6))
+    assert merged[0].glyphs == whole.glyphs
+    assert merged[0].runs[3].font_size == 7
+    assert merged[0].runs[3].baseline_shift == -2
+    # A normal-sized numeric label is not a script association.
+    whole.glyphs[3].font_size = 10
+    assert restore_log_fc_tokens(parts, whole.glyphs)[1] == []

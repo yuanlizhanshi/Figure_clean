@@ -186,6 +186,9 @@ def execute(request):
         return dict(
             size=report["final_size_pt"],
             optimization=report.get("optimization"),
+            annotation_layout=report.get("annotation_layout"),
+            texts=report.get("texts", []),
+            final_size_pt=report["final_size_pt"],
             layout=report.get("layout", {}),
             warnings=report.get("warnings", []),
         )

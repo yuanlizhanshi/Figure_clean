@@ -190,7 +190,7 @@ def union(boxes):
     ]
 
 
-def local_layout(node, faces, catalog):
+def local_layout(node, faces, catalog, *, include_boxes=False):
     cursor, boxes, origins = 0.0, [], []
     for span, face in zip(node, faces):
         p = properties(span)
@@ -202,7 +202,7 @@ def local_layout(node, faces, catalog):
             boxes.append([b[0] + cursor, b[1] - shift, b[2] + cursor, b[3] - shift])
             origins.append([cursor, -shift])
             cursor += advance + spacing
-    return union(boxes), cursor, origins
+    return (union(boxes), cursor, origins, boxes) if include_boxes else (union(boxes), cursor, origins)
 
 
 def anchor_local(kind, bbox, width):
@@ -302,6 +302,66 @@ def infer_axis_anchor(record, scene, bbox, width):
     return "left", 0.25, "unknown"
 
 
+def infer_tick_anchor(record, scene, bbox, width):
+    """Match numeric labels to repeated short tick strokes, without requiring a frame match."""
+    glyphs = record["logical"]["glyphs"]
+    if abs(glyphs[0]["direction"][0] - 1) > 0.001 or not re.fullmatch(
+        r"[0-9.,+−–eE×^ -]+", record["logical"]["text"].strip()
+    ):
+        return None
+    size = max(g["font_size"] for g in glyphs)
+    box = global_box(bbox, glyphs[0]["origin"], (1, 0), 1, (0, 0))
+    strokes = []
+    for graphic in scene["graphics"]:
+        src = graphic.get("pdf_source", {})
+        b = src.get("bounds")
+        if not b or src.get("stroke") is None or src.get("fill") is not None:
+            continue
+        dx, dy = b[2] - b[0], b[3] - b[1]
+        if min(dx, dy) < 0.01 and 0.05 < max(dx, dy) <= size:
+            strokes.append(("x" if dx < 0.01 else "y", b, src.get("stroke")))
+    matches = []
+    for axis, b, color in strokes:
+        cross = 1 if axis == "x" else 0
+        peers = [
+            other
+            for direction, other, ink in strokes
+            if direction == axis
+            and ink == color
+            and abs(other[cross] - b[cross]) < 0.02
+            and abs(other[cross + 2] - b[cross + 2]) < 0.02
+            and abs(other[1 - cross] - b[1 - cross]) > size
+        ]
+        if not peers:
+            continue
+        if axis == "x":
+            residual = abs(glyphs[0]["origin"][0] + width / 2 - b[0])
+            gap = box[1] - b[3]
+        else:
+            residual = abs(glyphs[0]["origin"][1] - b[1])
+            gap = b[0] - box[2]
+        if residual <= size and -0.1 <= gap <= 2 * size:
+            matches.append((residual, axis, b))
+    matches.sort(key=lambda item: item[0])
+    if not matches or (len(matches) > 1 and matches[1][0] - matches[0][0] < 0.25 * size):
+        return None
+    return matches[0][1], list(matches[0][2])
+
+
+def tick_anchor(axis, node, faces, catalog, bbox, width):
+    """Keep X labels below the axis and Y labels aligned by their baseline-sized body."""
+    if axis == "x":
+        return width / 2, bbox[1]
+    body = [
+        glyph_bounds(catalog.fonts[face], char, number(properties(span)["font-size"]) / PX)[0]
+        for span, face in zip(node, faces)
+        if abs(number(properties(span).get("baseline-shift", 0))) < 0.01
+        for char in span.text or ""
+    ]
+    bounds = union(body) if body else bbox
+    return width, (bounds[1] + bounds[3]) / 2
+
+
 def graphic_overlap_warnings(scene, old_boxes, new_boxes, scale, offset):
     """Conservative line/small-object intersections; never infer data semantics."""
     boxes, ids, kinds = [], [], []
@@ -364,10 +424,15 @@ def normalize_scene(source, scene, output, scale_config, typography, stroke, cat
             else (0.9 if source_anchor in ("middle", "end") else 0.25)
         )
         old_bbox, old_width, _ = local_layout(original, faces, catalog)
+        tick = None
         if record["id"] not in typography.anchors and source_anchor in (None, "start"):
             kind, confidence, inferred_role = infer_axis_anchor(record, scene, old_bbox, old_width)
             if role == "unknown":
                 role = inferred_role
+        if record["id"] not in typography.anchors:
+            tick = infer_tick_anchor(record, scene, old_bbox, old_width)
+            if tick:
+                kind, confidence, role = "tick-" + tick[0], 0.9, "tick_label"
         selected = True
         for key, value in typography.filters.items():
             actual = {
@@ -435,9 +500,14 @@ def normalize_scene(source, scene, output, scale_config, typography, stroke, cat
             if selected and typography.text_color:
                 values["fill"] = typography.text_color
             set_properties(span, **values)
-        new_bbox, new_width, local_origins = local_layout(node, new_faces, catalog)
+        new_bbox, new_width, local_origins, ink_boxes = local_layout(
+            node, new_faces, catalog, include_boxes=True
+        )
         old_anchor = anchor_local(kind, old_bbox, old_width)
         new_anchor = anchor_local(kind, new_bbox, new_width)
+        if tick:
+            old_anchor = tick_anchor(tick[0], original, faces, catalog, old_bbox, old_width)
+            new_anchor = tick_anchor(tick[0], node, new_faces, catalog, new_bbox, new_width)
         local_offset = [a - b for a, b in zip(old_anchor, new_anchor)]
         origin = glyphs[0]["origin"]
         direction = glyphs[0]["direction"]
@@ -461,9 +531,21 @@ def normalize_scene(source, scene, output, scale_config, typography, stroke, cat
                 anchor_kind=kind,
                 anchor_confidence=confidence,
                 anchor_pt=[v * scale + off for v, off in zip(anchor, offset)],
+                tick_reference_bounds_pt=(
+                    [v * scale + offset[i % 2] for i, v in enumerate(tick[1])] if tick else None
+                ),
                 original_body_size_pt=base,
                 final_body_size_pt=target,
                 bbox_pt=new_boxes[-1],
+                ink_offsets_pt=[
+                    [
+                        v - expected[0][i % 2]
+                        for i, v in enumerate(global_box(b, new_origin, direction, scale, offset))
+                    ]
+                    for b in ink_boxes
+                    if b[2] > b[0] and b[3] > b[1]
+                ],
+                reference_bbox_pt=old_boxes[-1],
                 fonts=new_faces,
                 sizes_pt=[number(properties(s)["font-size"]) / PX * scale for s in node],
                 expected_origins_pt=expected,
@@ -641,6 +723,7 @@ def scale_ai(
         )
         runtime.write(folder / "scaled.svg", folder / "result.ai")
         result["native"] = native_check(folder / "result.ai", len(scene["texts"]))
+        result["native"]["cleanup"] = getattr(runtime, "last_cleanup", {})
         with pymupdf.open(folder / "result.ai") as doc:
             validate_export(doc[0], result, FontCatalog(runtime.fonts))
             if layout is not None:

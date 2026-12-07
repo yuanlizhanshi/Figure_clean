@@ -10,7 +10,7 @@ with sync_playwright() as p:
  page.locator('#new').click();page.wait_for_timeout(300)
  page.locator('[data-shape="text"]').click();page.wait_for_timeout(300)
  page.locator('#label-text').fill('R = 10−4')
- page.locator('#font-size').fill('10')
+ page.locator('#label-size').fill('10')
  page.locator('#label-edit').click();page.wait_for_timeout(300)
  page.locator('#label-text').evaluate('(e)=>e.setSelectionRange(0,1)')
  page.locator('[data-text-style="italic"]').click();page.wait_for_timeout(300)

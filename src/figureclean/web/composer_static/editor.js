@@ -503,6 +503,8 @@ async function renderScene() {
         stroke: null,
         fontFamily: s.font_family || "Arial",
         fontSize: s.font_size_pt || 8,
+        fontWeight: s.font_weight || "normal",
+        fontStyle: s.font_style || "normal",
         top: y - (s.font_size_pt || 8) * 0.8,
       });
       if (s.runs) {
@@ -542,9 +544,10 @@ async function renderScene() {
     canvas.add(obj);
   }
   if (token !== renderGeneration) return;
+  addAnnotationHandles(panels);
   const objects = canvas
     .getObjects()
-    .filter((o) => selection.includes(o.panelId));
+    .filter((o) => !o.annotationId && selection.includes(o.panelId));
   selected = selection;
   if (objects.length === 1) canvas.setActiveObject(objects[0]);
   else if (objects.length > 1)
@@ -594,8 +597,27 @@ function updateProperties() {
     $("apply-color").checked = !!p.typography_config.text_color;
     $("color").value = p.typography_config.text_color || "#000000";
     $("optimize").checked = p.mode !== "scientific" || !!Object.keys(p.layout_config).length;
+    $("annotation-mode").value = p.layout_config?.annotations?.mode || (p.mode === "scientific" ? "preserve" : "smart");
+    const previous = $("annotation-id").value;
+    $("annotation-id").replaceChildren(new Option("Select annotation", ""));
+    for (const r of metadata[p.id]?.annotation_layout?.graph || []) {
+      if (!r.parent_panel) continue;
+      const locked = p.layout_config?.annotations?.locked?.includes(r.id);
+      $("annotation-id").add(new Option(`${locked ? "🔒 " : ""}${r.text}${r.target ? " · bound" : " · unbound"}`, r.id));
+    }
+    $("annotation-id").value = previous;
   }
   $("label-text").value = p?.text || "";
+  if (p?.type === "text") {
+    if (document.activeElement !== $("label-size"))
+      $("label-size").value = p.font_size_pt || 8;
+    if (document.activeElement !== $("label-font"))
+      $("label-font").value = p.font_family || "Arial";
+    if (document.activeElement !== $("label-case"))
+      $("label-case").value = p.case_mode || "asis";
+    if (document.activeElement !== $("label-style"))
+      $("label-style").value = labelStyleValue(p);
+  }
 }
 canvas.on("selection:created", () => {
   if (rendering) return;
@@ -623,9 +645,13 @@ canvas.on("selection:cleared", () => {
 canvas.on(
   "object:modified",
   safe(async (e) => {
+    if (e.target.annotationId) {
+      await saveAnnotationDrag(e.target);
+      return;
+    }
     const objects =
       e.target.type === "activeselection" ? e.target.getObjects() : [e.target];
-    const affected = [];
+    const resized = [];
     for (const obj of objects) {
       const p = item(obj.panelId);
       if (!p || p.locked) continue;
@@ -654,14 +680,18 @@ canvas.on(
       }
       p.x_pt = x;
       p.y_pt = y;
-      if (p.source_id && Math.abs(oldW - ww) > 0.01) affected.push(p.id);
+      if (p.source_id && Math.abs(oldW - ww) > 0.01) {
+        resized.push(p.id);
+        metadata[p.id] = { ...(metadata[p.id] || {}), stale: true };
+        revisions[p.id] = (revisions[p.id] || 0) + 1;
+        pending.delete(p.id);
+      }
     }
     commit();
-    if (affected.length)
-      status("Rebuilding panel from original scene…", false, true);
     await render();
-    for (const id of affected) recompute(id);
-    if (!affected.length && objects.length) {
+    if (resized.length) {
+      status("Size changed. Click Apply to regenerate the preview and typography.");
+    } else if (objects.length) {
       const moved = item(objects[0].panelId);
       if (moved)
         status(
@@ -810,8 +840,8 @@ async function recomputePanel(id) {
     await render();
     status(
       "Panel ready · vector export preserved" +
-        (r.layout?.new_text_overlaps?.length || 0
-          ? ` · Warning: ${r.layout.new_text_overlaps.length} text overlaps`
+        ((r.annotation_layout?.remaining_new_or_worsened ?? r.layout?.new_text_overlaps?.length) || 0
+          ? ` · Warning: ${r.annotation_layout?.remaining_new_or_worsened ?? r.layout.new_text_overlaps.length} new/worsened text overlaps`
           : ""),
     );
   } catch (e) {
@@ -843,12 +873,18 @@ for (const [id, key] of [
         const ratio = value / p[key];
         p.width_pt *= ratio;
         p.height_pt *= ratio;
-        if (p.source_id) ids.push(p.id);
+        if (p.source_id) {
+          ids.push(p.id);
+          metadata[p.id] = { ...(metadata[p.id] || {}), stale: true };
+          revisions[p.id] = (revisions[p.id] || 0) + 1;
+          pending.delete(p.id);
+        }
       } else p[key] = value;
     }
     commit();
     await render();
-    ids.forEach(recompute);
+    if (ids.length)
+      status("Size changed. Click Apply to regenerate the preview and typography.");
   });
 for (const [id, key] of [
   ["art-w", "width_pt"],
@@ -975,7 +1011,11 @@ function layers() {
     const row = document.createElement("div");
     row.className = "layer" + (selected.includes(p.id) ? " active" : "");
     const t = document.createElement("span");
-    t.textContent = (metadata[p.id]?.error ? "⚠ Failed · " : "") + (p.locked ? "🔒 " : "") + (p.name || p.text || p.type);
+    t.textContent =
+      (metadata[p.id]?.stale ? "⟳ Apply · " : "") +
+      (metadata[p.id]?.error ? "⚠ Failed · " : "") +
+      (p.locked ? "🔒 " : "") +
+      (p.name || p.text || p.type);
     row.append(t);
     row.onclick = () => {
       selected = [p.id];
@@ -1023,7 +1063,7 @@ async function apply(all = false) {
       ? { mode: "target", target_width_pt: +$("stroke").value }
       : {};
     p.layout_config = $("optimize").checked
-      ? { mode: "flexible_height", preserve_data_aspect_ratio: "always" }
+      ? { mode: "flexible_height", preserve_data_aspect_ratio: "always", annotations: { ...(p.layout_config?.annotations || {}), mode: $("annotation-mode").value } }
       : {};
   }
   commit();
@@ -1091,7 +1131,69 @@ for (const b of document.querySelectorAll("[data-align]"))
     if (["width", "height"].includes(action))
       for (const p of ps) await recompute(p.id);
   });
+function labelCaseText(text, mode) {
+  if (mode === "upper") return text.toUpperCase();
+  if (mode === "lower") return text.toLowerCase();
+  return text;
+}
+
+function labelStyleValue(shape) {
+  const weight = shape.font_weight || (shape.runs || []).find((r) => r.weight)?.weight;
+  const style = shape.font_style || (shape.runs || []).find((r) => r.style)?.style;
+  if (weight === "bold" && style === "italic") return "bold-italic";
+  if (weight === "bold") return "bold";
+  if (style === "italic") return "italic";
+  if (weight === "normal" || style === "normal") return "normal";
+  return "";
+}
+
+function setLabelWholeStyle(shape, value) {
+  const parts = {
+    "": [null, null],
+    normal: ["normal", "normal"],
+    bold: ["bold", "normal"],
+    italic: ["normal", "italic"],
+    "bold-italic": ["bold", "italic"],
+  }[value] || [null, null];
+  const [weight, style] = parts;
+  if (weight) shape.font_weight = weight;
+  else delete shape.font_weight;
+  if (style) shape.font_style = style;
+  else delete shape.font_style;
+  // "Original" preserves per-character rich-text styles; an explicit
+  // Regular/Bold/Italic choice applies to the whole label.
+  if (!weight && !style) return;
+  for (const run of shape.runs || []) {
+    if (weight) run.weight = weight;
+    else delete run.weight;
+    if (style) run.style = style;
+    else delete run.style;
+  }
+}
+
+function applyLabelControls(targets = null) {
+  const selected = targets || chosen().filter((s) => s.type === "text");
+  if (!selected.length) return false;
+  const mode = $("label-case").value;
+  const size = +$("label-size").value;
+  const family = $("label-font").value.trim() || "Arial";
+  const styleValue = $("label-style").value;
+  for (const shape of selected) {
+    shape.text = labelCaseText(shape.text || "", mode);
+    for (const run of shape.runs || []) run.text = labelCaseText(run.text, mode);
+    shape.case_mode = mode;
+    if (Number.isFinite(size) && size > 0) shape.font_size_pt = size;
+    shape.font_family = family;
+    setLabelWholeStyle(shape, styleValue);
+  }
+  return true;
+}
+
 $("labels").onclick = () => {
+  const mode = $("label-case").value || "upper";
+  const size = +$("label-size").value || 8;
+  const family = $("label-font").value.trim() || "Arial";
+  const styleValue = $("label-style").value;
   for (const [i, p] of project.panels.entries()) {
     if (project.shapes.some((s) => s.panel_id === p.id)) continue;
     let n = i,
@@ -1100,18 +1202,22 @@ $("labels").onclick = () => {
       label = String.fromCharCode(65 + (n % 26)) + label;
       n = Math.floor(n / 26) - 1;
     } while (n >= 0);
-    project.shapes.push({
+    const text = labelCaseText(label, mode === "asis" ? "upper" : mode);
+    const shape = {
       id: crypto.randomUUID(),
       type: "text",
-      text: label,
-      name: "Label " + label,
+      text,
+      name: "Label " + text,
       panel_id: p.id,
       x_pt: 0,
       y_pt: -2 * MM,
-      font_family: "Arial",
-      font_size_pt: 8,
+      font_family: family,
+      font_size_pt: size,
+      case_mode: mode,
       visible: true,
-    });
+    };
+    setLabelWholeStyle(shape, styleValue);
+    project.shapes.push(shape);
   }
   commit();
   render();
@@ -1138,15 +1244,35 @@ for (const b of document.querySelectorAll("[data-shape]"))
     render();
   };
 $("label-edit").onclick = () => {
+  const mode = $("label-case").value;
+  const formatted = labelCaseText($("label-text").value, mode);
   for (const s of chosen().filter((s) => s.type === "text")) {
-    if (s.text !== $("label-text").value) delete s.runs;
-    s.text = $("label-text").value;
-    s.font_size_pt = +$("font-size").value;
-    s.font_family = $("font").value || "Arial";
+    if (s.text !== formatted) delete s.runs;
+    else for (const run of s.runs || []) run.text = labelCaseText(run.text, mode);
+    s.text = formatted;
+    s.case_mode = mode;
+    s.font_size_pt = +$("label-size").value || s.font_size_pt || 8;
+    s.font_family = $("label-font").value.trim() || "Arial";
+    setLabelWholeStyle(s, $("label-style").value);
   }
   commit();
   render();
 };
+for (const id of ["label-case", "label-size", "label-font", "label-style"])
+  $(id).onchange = safe(() => {
+    if (applyLabelControls()) {
+      commit();
+      render();
+    }
+  });
+$("label-style-all").onclick = safe(() => {
+  const targets = project.shapes.filter((s) => s.type === "text");
+  if (!targets.length) throw Error("No labels to update.");
+  applyLabelControls(targets);
+  commit();
+  render();
+  status(`Updated ${targets.length} label(s).`);
+});
 $("unbind").onclick = () => {
   for (const s of chosen()) {
     const p = project.panels.find((p) => p.id === s.panel_id);
@@ -1407,3 +1533,67 @@ selectionLock.onclick = () => {
 canvas.on("after:render", updateSelectionLock);
 $("workspace").addEventListener("scroll", updateSelectionLock);
 window.addEventListener("resize", updateSelectionLock);
+
+
+// Internal annotation handles edit only source text and its explicit leader.
+function annotationSelection() {
+  const p = chosen().find(p => p.source_id);
+  const id = $("annotation-id").value;
+  const r = metadata[p?.id]?.annotation_layout?.graph?.find(r => r.id === id);
+  if (!p || !r) throw Error("Select a prepared panel and an annotation first");
+  p.layout_config.annotations ||= { mode: "smart" };
+  return { p, r, config: p.layout_config.annotations };
+}
+$("annotation-lock").onclick = safe(async () => {
+  const {p,r,config} = annotationSelection();
+  const locks = new Set(config.locked || []);
+  locks.has(r.id) ? locks.delete(r.id) : locks.add(r.id);
+  config.locked = [...locks]; commit(); await render();
+});
+$("annotation-bind").onclick = safe(async () => {
+  const {p,r,config} = annotationSelection();
+  if (!$("annotation-target-x").value || !$("annotation-target-y").value) throw Error("Enter both source target coordinates");
+  config.targets ||= {};
+  config.targets[r.id] = [+$("annotation-target-x").value, +$("annotation-target-y").value];
+  commit(); await recompute(p.id);
+});
+$("annotation-reoptimize").onclick = safe(async () => {
+  const {p,r,config} = annotationSelection();
+  if (config.positions) delete config.positions[r.id];
+  config.mode = "smart"; commit(); await recompute(p.id);
+});
+$("annotation-handles").onchange = safe(render);
+function addAnnotationHandles(panels) {
+  if (!$("annotation-handles").checked) return;
+  for (const p of panels) {
+    if (!selected.includes(p.id) || p.locked) continue;
+    const meta = metadata[p.id]; if (!meta?.annotation_layout) continue;
+    const ratio = p.width_pt / meta.final_size_pt[0];
+    const angle = p.rotation_deg * Math.PI / 180;
+    const world = (x,y) => [p.x_pt + ratio*(x*Math.cos(angle)-y*Math.sin(angle)),p.y_pt + ratio*(x*Math.sin(angle)+y*Math.cos(angle))];
+    for (const r of meta.annotation_layout.graph) {
+      if (!r.target || p.layout_config?.annotations?.locked?.includes(r.id)) continue;
+      const text = meta.texts.find(t => t.id === r.id); if (!text) continue;
+      const b = text.bbox_pt, center = world((b[0]+b[2])/2,(b[1]+b[3])/2), target = world(...r.target);
+      const line = new fabric.Line([...target,...center], {stroke:"#008477",strokeWidth:.5,selectable:false,evented:false});
+      const handle = new fabric.Rect({left:center[0],top:center[1],originX:"center",originY:"center",width:(b[2]-b[0])*ratio,height:(b[3]-b[1])*ratio,angle:p.rotation_deg,fill:"rgba(0,132,119,0.08)",stroke:"#008477",strokeWidth:.4,hasControls:false});
+      handle.panelId = p.id; handle.annotationId = r.id; handle.annotationStart = center; handle.annotationLine = line;
+      canvas.add(line);canvas.add(handle);
+    }
+  }
+}
+canvas.on("object:moving", e => {
+  const o=e.target;
+  if (o.annotationId) { o.annotationLine.set({x2:o.left,y2:o.top}); canvas.requestRenderAll(); }
+});
+async function saveAnnotationDrag(o) {
+  const p = item(o.panelId), meta = metadata[p.id];
+  const r = meta.annotation_layout.graph.find(r => r.id === o.annotationId);
+  const text = meta.texts.find(t => t.id === o.annotationId);
+  const angle = -p.rotation_deg*Math.PI/180, ratio = p.width_pt/meta.final_size_pt[0];
+  const dx=o.left-o.annotationStart[0],dy=o.top-o.annotationStart[1];
+  const local=[(dx*Math.cos(angle)-dy*Math.sin(angle))/ratio,(dx*Math.sin(angle)+dy*Math.cos(angle))/ratio];
+  p.layout_config.annotations.positions ||= {};
+  p.layout_config.annotations.positions[r.id]=local.map((v,i)=>(text.expected_origins_pt[0][i]+v-r.data_offset[i])/r.data_scale);
+  commit(); await recompute(p.id);
+}

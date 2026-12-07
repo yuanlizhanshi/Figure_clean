@@ -369,6 +369,20 @@ class NativeRuntime:
             logger.info("Final cleanup reused from the prepared geometry")
             if hasattr(self, "audit"):
                 self.audit.timings("proof_native_writer", {"cleanup_reused": 1.0})
+        if cleanup:
+            from .flat_artwork import flatten_artwork
+
+            flat = output.with_suffix(".flat.svg")
+            logger.info("Stage: resolving clips and flattening final artwork")
+            try:
+                flat_report = flatten_artwork(geometry, flat, self.inkscape, self.env)
+            except Exception as exc:
+                raise ExportError("ANIM_OUTPUT", "flat artwork", str(exc)) from exc
+            self.last_cleanup["flat_artwork"] = flat_report
+            self.last_cleanup["pre_flat_remaining_clips"] = self.last_cleanup.get("remaining_clips", [])
+            self.last_cleanup["remaining_clips"] = []
+            self.last_cleanup["remaining_clip_count"] = 0
+            geometry = flat
         base_geometry = geometry
         color_started = time.perf_counter()
         writer_svg = output.with_suffix(".writer.svg")
@@ -446,6 +460,15 @@ class NativeRuntime:
                     "proof_native_writer",
                     {"stroke_to_path": round(time.perf_counter() - stroke_started, 4)},
                 )
+        if cleanup:
+            from .proof_export import native_structure
+
+            structure = native_structure(output)
+            self.last_cleanup["native_structure"] = structure
+            output.with_suffix(".cleanup.json").write_text(json.dumps(self.last_cleanup, indent=2))
+            if any(structure.values()):
+                output.unlink(missing_ok=True)
+                raise ExportError("ANIM_OUTPUT", "flat artwork validation", str(structure))
         if hasattr(self, "audit"):
             self.audit.timings(
                 "proof_native_writer", {"writer_total": round(time.perf_counter() - writer_started, 4)}

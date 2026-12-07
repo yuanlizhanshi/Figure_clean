@@ -5,8 +5,10 @@ separation. Plot cues reuse Scientific Inkscape's rectangle/axis approach,
 with independent PDF clip, tick and image evidence before accepting panels.
 """
 
-from dataclasses import dataclass, asdict, field
+from dataclasses import dataclass, asdict, field, replace
+import copy
 import math
+from pathlib import Path
 import re
 import time
 
@@ -39,7 +41,8 @@ class LayoutConfig:
     max_width_pt: float | None = None
     min_height_pt: float | None = None
     max_height_pt: float | None = None
-    min_text_gap_pt: float = 1.5
+    min_text_gap_pt: float | None = None
+    automatic_text_gap: bool | None = None
     min_panel_gap_mm: float = 2
     outer_margin_pt: float = 2
     min_data_size_pt: float = 24
@@ -50,8 +53,17 @@ class LayoutConfig:
     allow_tick_rotation: bool = False
     allow_tick_removal: bool = False
     allow_font_reduction: bool = False
+    annotations: dict | None = None
 
     def __post_init__(self):
+        if self.automatic_text_gap is None:
+            self.automatic_text_gap = self.min_text_gap_pt is None
+        if self.min_text_gap_pt is None:
+            self.min_text_gap_pt = 1.5
+        if self.annotations is not None:
+            from .annotations import AnnotationConfig
+
+            AnnotationConfig(**self.annotations)
         if self.mode not in {
             "fixed",
             "adaptive",
@@ -419,6 +431,7 @@ def detect_panels(pdf_bytes, config):
                 xb[xi + 1],
                 yb[yi + 1],
             ]
+            p["original_grid_bounds"] = list(p["original_panel_bounds"])
         # Repeated opaque panel backdrops provide stronger ownership evidence
         # than midpoint cuts through asymmetric axis decorations. Use them only
         # when every frame has a unique, nonoverlapping enclosing rectangle.
@@ -433,7 +446,7 @@ def detect_panels(pdf_bytes, config):
                 enclosed = [p for p in accepted if rect.contains(pymupdf.Rect(p["original_data_bounds"]))]
                 if len(enclosed) == 1 and (page.rect + (-0.01, -0.01, 0.01, 0.01)).contains(rect):
                     data = enclosed[0]["original_data_bounds"]
-                    if data[0] - rect.x0 >= 2 and rect.y1 - data[3] >= 2:
+                    if min(data[0] - rect.x0, data[1] - rect.y0, rect.x1 - data[2], rect.y1 - data[3]) >= 2:
                         backdrops.append((enclosed[0]["id"], rect))
         enclosing = {}
         for ident, rect in backdrops:
@@ -479,9 +492,46 @@ def detect_panels(pdf_bytes, config):
 def owner(bounds, panels):
     center = pymupdf.Point((bounds[0] + bounds[2]) / 2, (bounds[1] + bounds[3]) / 2)
     matches = [p for p in panels if pymupdf.Rect(p["original_panel_bounds"]).contains(center)]
+    if not matches:
+        # A white backdrop may cover only the data/axis area, excluding facet
+        # headers. Keep the independently inferred grid cell for those objects.
+        matches = [
+            p
+            for p in panels
+            if p.get("original_grid_bounds") and pymupdf.Rect(p["original_grid_bounds"]).contains(center)
+        ]
     if len(matches) != 1:
         raise LayoutInfeasible("An object cannot be assigned uniquely to a panel")
     return matches[0]
+
+
+def axis_title_owner(bounds, rotation, panels):
+    """Attach vertical titles to evidenced axes, not inferred cell midpoints."""
+    if not 45 < abs(rotation) < 135:
+        return None
+    cx, cy = (bounds[0] + bounds[2]) / 2, (bounds[1] + bounds[3]) / 2
+    if any(pymupdf.Rect(p["original_data_bounds"]).contains(pymupdf.Point(cx, cy)) for p in panels):
+        return None
+    candidates = []
+    for panel in panels:
+        d = panel["original_data_bounds"]
+        if not d[1] <= cy <= d[3]:
+            continue
+        if cx < d[0] and panel.get("y_ticks"):
+            candidates.append((d[0] - cx, panel))
+        elif cx > d[2] and panel.get("right_y_ticks"):
+            candidates.append((cx - d[2], panel))
+    candidates = [
+        item
+        for item in candidates
+        if item[0] <= 0.3 * (item[1]["original_data_bounds"][2] - item[1]["original_data_bounds"][0])
+    ]
+    candidates.sort(key=lambda item: item[0])
+    # Keep ambiguous ownership with the existing cell model. This rule never
+    # guesses an annotation's relationship to individual data points.
+    if candidates and (len(candidates) == 1 or candidates[0][0] < 0.8 * candidates[1][0]):
+        return candidates[0][1]
+    return None
 
 
 def shared_right_decoration(bounds, panels):
@@ -568,7 +618,11 @@ def build_graph(scene, result, panels, config):
             max(g["bbox"][3] for g in gs),
         ]
         shared = shared_decoration_region(b, panels, text=t["text"])
-        p = dict(id=None, original_data_bounds=b) if shared else owner(b, panels)
+        p = (
+            dict(id=None, original_data_bounds=b)
+            if shared
+            else (axis_title_owner(b, source["rotation"], panels) or owner(b, panels))
+        )
         d = p["original_data_bounds"]
         cx, cy = (b[0] + b[2]) / 2, (b[1] + b[3]) / 2
         rotation = source["rotation"]
@@ -670,20 +724,43 @@ def tick_bundles(entries, texts, role):
             texts[g["id"]]["final_body_size_pt"] / texts[g["id"]]["original_body_size_pt"] for g in members
         )
         boxes = []
+        ink_boxes = []
         for entry in members:
             text = texts[entry["id"]]
             origin = text["expected_origins_pt"][0]
             delta = [(entry["original_origin"][axis] - first[axis]) * ratio for axis in (0, 1)]
             box = [text["bbox_pt"][i] - origin[i % 2] + delta[i % 2] for i in range(4)]
             boxes.append(box)
+            ink_boxes.extend(
+                [
+                    [b[i] + delta[i % 2] for i in range(4)]
+                    for b in text.get(
+                        "ink_offsets_pt", [[text["bbox_pt"][i] - origin[i % 2] for i in range(4)]]
+                    )
+                ]
+            )
             entry["tick_bundle_offset"] = delta
         bounds = [min(box[i] for box in boxes) if i < 2 else max(box[i] for box in boxes) for i in range(4)]
         for entry in members:
             entry["tick_bundle_bounds"] = bounds
             entry["tick_bundle_origin"] = first
             entry["tick_bundle_ratio"] = ratio
-        bundles.append(dict(position=position, bounds=bounds, members=members))
+        bundles.append(dict(position=position, bounds=bounds, ink_boxes=ink_boxes, members=members))
     return bundles
+
+
+def horizontal_tick_separation(a, b, gap):
+    """Use measured glyph ink, retaining the requested Euclidean ink clearance."""
+    ab, bb = a["bounds"], b["bounds"]
+    ac, bc = (ab[0] + ab[2]) / 2, (bb[0] + bb[2]) / 2
+    need = 0.0
+    for first in a["ink_boxes"]:
+        for second in b["ink_boxes"]:
+            dy = max(0.0, second[1] - bb[1] - (first[3] - ab[1]), first[1] - ab[1] - (second[3] - bb[1]))
+            if dy < gap or (gap == 0 and dy == 0):
+                clearance = math.sqrt(max(0.0, gap * gap - dy * dy))
+                need = max(need, first[2] - ac - (second[0] - bc) + clearance)
+    return need
 
 
 def title_attachment(entries, texts):
@@ -702,6 +779,46 @@ def title_attachment(entries, texts):
 
 
 def optimize_scene(svg, scene, result, pdf_bytes, config):
+    """Prefer generous spacing; compact only implicit defaults transactionally."""
+    config = config if isinstance(config, LayoutConfig) else LayoutConfig(**config)
+    original_svg = Path(svg).read_bytes()
+    original_result = copy.deepcopy(result)
+    gaps = [config.min_text_gap_pt]
+    if config.automatic_text_gap and config.mode != "fixed":
+        gaps += [value for value in (1.0, 0.5, 0.25) if value < config.min_text_gap_pt]
+    last_error = None
+    for gap in gaps:
+        candidate = copy.deepcopy(original_result)
+        attempt = replace(config, min_text_gap_pt=gap, automatic_text_gap=False)
+        try:
+            report = _optimize_scene(svg, scene, candidate, pdf_bytes, attempt)
+        except LayoutInfeasible as exc:
+            Path(svg).write_bytes(original_svg)
+            if not any(issue.get("type") == "linear_model_conflict" for issue in exc.issues):
+                raise
+            last_error = exc
+            continue
+        except Exception:
+            Path(svg).write_bytes(original_svg)
+            raise
+        if gap != gaps[0] and report.get("status") != "feasible":
+            Path(svg).write_bytes(original_svg)
+            continue
+        report["spacing_adjustment"] = dict(
+            automatic=config.automatic_text_gap,
+            preferred_gap_pt=gaps[0],
+            applied_gap_pt=gap,
+            compacted=gap != gaps[0],
+            font_sizes_reduced=False,
+            width_relaxed=False,
+        )
+        result.clear()
+        result.update(candidate)
+        return report
+    raise last_error
+
+
+def _optimize_scene(svg, scene, result, pdf_bytes, config):
     """Solve and apply one grid layout, preserving every existing scene object."""
     start = time.monotonic()
     config = config if isinstance(config, LayoutConfig) else LayoutConfig(**config)
@@ -786,6 +903,25 @@ def optimize_scene(svg, scene, result, pdf_bytes, config):
     pgap = config.min_panel_gap_mm * 72 / 25.4
     outer = config.outer_margin_pt
     before = collision_records(result["texts"])
+    movable_annotations = set()
+    if config.annotations is not None and config.annotations.get("mode", "smart") != "preserve":
+        from .annotation_adapter import build_annotation_graph
+        from .annotations import AnnotationConfig
+
+        reference = dict(
+            texts=[
+                dict(
+                    id=t["id"],
+                    bbox_pt=[(v - offset[i % 2]) / scale for i, v in enumerate(t["reference_bbox_pt"])],
+                    anchor_pt=[(t["original_scaled_origins_pt"][0][i] - offset[i]) / scale for i in (0, 1)],
+                )
+                for t in result["texts"]
+            ]
+        )
+        associations = build_annotation_graph(
+            scene, reference, result, pdf_bytes, AnnotationConfig(**config.annotations)
+        )
+        movable_annotations = {r["id"] for r in associations if r["target"] is not None and not r["locked"]}
     graphics = []
     ids = {n.get("id"): n for n in root.iter() if n.get("id")}
     for n in group:
@@ -1037,6 +1173,12 @@ def optimize_scene(svg, scene, result, pdf_bytes, config):
                 for a, b in zip(ticks, ticks[1:]):
                     ta, tb = a["bounds"], b["bounds"]
                     need = ((ta[index + 2] - ta[index]) + (tb[index + 2] - tb[index])) / 2 + gap
+                    if role == "XTickLabel":
+                        need = horizontal_tick_separation(a, b, gap)
+                    context = {
+                        **context,
+                        "objects": [entry["id"] for bundle in (a, b) for entry in bundle["members"]],
+                    }
                     add((b["position"] - a["position"]) * factor >= need)
             for g in entries:
                 context = {"scope": "text", "panel": p["id"], "objects": [g["id"]], "role": g["role"]}
@@ -1051,7 +1193,7 @@ def optimize_scene(svg, scene, result, pdf_bytes, config):
                 if g["role"] == "XAxisTitle":
                     add(left[c] >= w / 2 + gap - dw * factor / 2)
                     add(right[c] >= w / 2 + gap - dw * factor / 2)
-                if g["role"] == "Annotation":
+                if g["role"] == "Annotation" and g["id"] not in movable_annotations:
                     u = (g["original_origin"][0] - d[0]) / dw
                     add(dw * (1 - u) * factor >= w + gap)
         for constraint, context, _ in constraint_records:
@@ -1086,6 +1228,16 @@ def optimize_scene(svg, scene, result, pdf_bytes, config):
             relaxed.addConstraint((finalwidth == 0) | "strong")
             relaxed.addConstraint((finalheight == 0) | "weak")
             relaxed.updateVariables()
+            diagnosis["binding_axis_constraints"] = [
+                dict(
+                    expression=str(c),
+                    context=scope,
+                    labels=[texts[ident]["text"] for ident in scope.get("objects", [])],
+                )
+                for c, scope, _ in constraint_records
+                if scope.get("scope") == "axis" and abs(c.expression().value()) < 1e-7
+            ]
+            diagnosis["internal_grid"] = dict(columns=cols, rows=rows)
             diagnosis["size_estimate"] = dict(
                 width_pt=finalwidth.value(),
                 height_pt=finalheight.value(),
@@ -1094,8 +1246,15 @@ def optimize_scene(svg, scene, result, pdf_bytes, config):
             )
         except kiwi.UnsatisfiableConstraint:
             diagnosis["estimate_unavailable"] = "Non-size constraints conflict in the current model"
+        hint = "Review the reported constraints and size estimate; no dimensions were changed."
+        if config.mode in ("flexible_height", "fixed_width"):
+            hint = (
+                f"Height growth is already enabled. This PDF contains {cols} internal columns; "
+                "the current model keeps tick labels on one row. Check horizontal axis spacing, "
+                "not the number of PDFs on the Composer artboard."
+            )
         raise LayoutInfeasible(
-            f"Current layout model could not satisfy {config.mode} constraints at {width * 25.4 / 72:.3f} mm, current fonts, min data {config.min_data_size_pt} pt and area retention {config.min_area_retention:.0%}. Use flexible height, a wider artboard or fewer panels. Constraint: {exc}",
+            f"Current layout model could not satisfy {config.mode} constraints at {width * 25.4 / 72:.3f} mm, current fonts, min data {config.min_data_size_pt} pt and area retention {config.min_area_retention:.0%}. {hint} Constraint: {exc}",
             issues=[diagnosis],
         ) from exc
     data_scale = factor.value()
@@ -1343,7 +1502,7 @@ def optimize_scene(svg, scene, result, pdf_bytes, config):
             elif role == "TopDecoration":
                 nx = b[0] - rel[0] + g.get("leading_width_pt", 0)
                 ny = g["desired_bbox_top"] - rel[1]
-            elif role == "Annotation" and config.mode != "fixed":
+            elif role == "Annotation" and config.mode != "fixed" and config.annotations is None:
                 # Keep the normalized anchor unless enlarged ink crosses a data
                 # border. Permit a bounded inset, never unconstrained repulsion.
                 low_x, high_x = b[0] + gap - rel[0], b[2] - gap - rel[2]
@@ -1434,6 +1593,49 @@ def optimize_scene(svg, scene, result, pdf_bytes, config):
         ],
     )
     result["layout"]["mode"] = config.mode
+    if config.annotations is not None:
+        from .annotation_adapter import apply_annotation_layout
+        from .annotations import AnnotationConfig
+
+        reference = dict(
+            texts=[
+                dict(
+                    id=t["id"],
+                    bbox_pt=[(v - offset[i % 2]) / scale for i, v in enumerate(t["reference_bbox_pt"])],
+                    anchor_pt=[(t["original_scaled_origins_pt"][0][i] - offset[i]) / scale for i in (0, 1)],
+                )
+                for t in result["texts"]
+            ]
+        )
+        # Work on a sibling copy: failure cannot publish a half-updated scene.
+        import copy
+
+        temporary = Path(str(svg) + ".annotation-stage.svg")
+        etree.ElementTree(root).write(str(temporary), encoding="utf-8", xml_declaration=True)
+        staged = copy.deepcopy(result)
+        try:
+            annotation = apply_annotation_layout(
+                temporary, scene, reference, staged, pdf_bytes, AnnotationConfig(**config.annotations)
+            )
+            unresolved = annotation["remaining_new_or_worsened"] or annotation["overflow"]
+            if (
+                config.mode != "fixed"
+                and unresolved
+                and config.annotations.get("mode", "smart") != "preserve"
+            ):
+                raise LayoutInfeasible(
+                    "Annotation candidate search retains conflicts; no claim of continuous infeasibility",
+                    issues=[annotation],
+                )
+            staged["optimization"]["annotation_layout"] = annotation
+            staged["optimization"]["remaining_collisions"] = annotation["remaining_new_or_worsened"]
+            staged["optimization"]["status"] = "unresolved" if unresolved else "feasible"
+            temporary.replace(svg)
+            result.clear()
+            result.update(staged)
+            return result["optimization"]
+        finally:
+            temporary.unlink(missing_ok=True)
     if config.mode != "fixed" and (after or overflow):
         raise LayoutInfeasible(
             f"Constraint solution failed final collision validation: {len(after)} text intersections, {len(overflow)} overflows. No AI exported."
@@ -1450,6 +1652,7 @@ def validate_optimized_export(page, result):
     minimum = min((a.distance(b) for i, a in enumerate(shapes) for b in shapes[i + 1 :]), default=None)
     import numpy as np
     from scipy.optimize import linear_sum_assignment
+    from .fidelity import visible_path_bounds
 
     cleanup = (result.get("native", {}).get("cleanup") or {}).get("changes", [])
     removed = {c["id"] for c in cleanup if c["kind"] == "unoccluding_white_rectangle_removed"}
@@ -1465,7 +1668,7 @@ def validate_optimized_export(page, result):
     report["final_graphic_objects"] = len(graphics)
     geometry_checks = []
     for kind, observed in [
-        ("path", [list(p["rect"]) for p in page.get_drawings()]),
+        ("path", visible_path_bounds(page)),
         ("image", [list(p["bbox"]) for p in page.get_image_info()]),
     ]:
         expected = [
@@ -1497,6 +1700,15 @@ def validate_optimized_export(page, result):
         raster_image_count=len(page.get_image_info()),
         path_paint_count=len(page.get_drawings()),
     )
+    if result.get("annotation_layout"):
+        from .annotations import overlap_report
+
+        graph = result["annotation_layout"]["graph"]
+        baseline = {r["id"]: shapely_box(*r["reference_bbox"]) for r in graph}
+        observed = {t["id"]: shapely_box(*t["actual_bbox_pt"]) for t in result["texts"]}
+        classified = overlap_report(baseline, observed)
+        report["export_validation"]["reference_aware_collisions"] = classified
+        collisions = [c for c in classified if c["excess_area_pt2"] > 0.01]
     failed = bool(
         collisions or result["layout"]["artboard_overflow"] or not result["glyph_validation"]["passed"]
     )

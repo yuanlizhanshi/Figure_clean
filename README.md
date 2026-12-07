@@ -246,3 +246,15 @@ Open http://127.0.0.1:8765. See [Composer guide](docs/composer.md) and
 新增独立的 FastAPI + Fabric.js 本地编辑器，支持自由摆放 PDF panel、毫米输入、科研字体设置、
 原生标签、项目保存重开及原生 AI 导出。Composer 是默认网页。启动命令同上，
 访问 http://127.0.0.1:8765；详细操作和已知限制见上述中英双语文档。
+
+### Reference-aware annotation layout / 参考原图的科研标注排版
+
+Composer now offers Preserve, Smart and Full annotation modes. Smart adjusts only
+local conflicts introduced or worsened by typography, preserves data-side leader
+endpoints, and leaves unassociated labels locked. See [configuration, evidence and
+limits](docs/annotation-layout.md). Native-AI validation and Illustrator reopen are
+reported separately; unresolved or unverified cases are not advertised as passes.
+
+Composer 新增保留、智能和完整标注调整模式。智能模式处理字号变化引入或加重的局部
+冲突，固定引导线数据端点，无法可靠关联的标注保持锁定。配置、实测与限制见上述双语
+文档；原生文件检查和 Illustrator 重新打开分别报告，不将未解决或未验证项宣称通过。

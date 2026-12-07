@@ -12,9 +12,9 @@ figureclean composer --port 8765
 
 Open **http://127.0.0.1:8765**. Import PDFs into the resource library, then click or drag the desired pages onto the artboard. Clicking an already placed resource selects its latest visible instance; use **+ Insert** or drag again to create another independent copy. New instances start offset to reduce accidental stacking. Insertion and layer/resource selection return to the arrow tool. The active tool is highlighted; press **V** to leave Pan mode. Use **Alt-drag** to move a selected panel beneath overlapping panels. Drag, corner/edge resize, rotation and numeric millimeter fields change the canonical project. Resizing preserves aspect ratio; zoom only changes the display. Shift-click or marquee-select panels for alignment and batch formatting.
 
-The right inspector provides typography, minimum font size, stroke width and optional scientific layout with flexible height. Apply formatting to the selection or all panels. A layout failure is reported explicitly. Panel previews are regenerated asynchronously from the original scene; a stale response cannot overwrite a newer size/configuration. Scientific layout can change panel height, which is reflected on the canvas. Data-region alignment requires reliable detected regions; it never substitutes the PDF page box.
+The right inspector provides typography, minimum font size, stroke width and optional scientific layout with flexible height. Apply formatting to the selection or all panels. A layout failure is reported explicitly. Resizing updates the canonical geometry only; clicking **Apply selected** / **Apply all** regenerates the panel preview and applies typography/layout. Preview requests are asynchronous; a stale response cannot overwrite a newer size/configuration. Scientific layout can change panel height, which is reflected on the canvas. Data-region alignment requires reliable detected regions; it never substitutes the PDF page box.
 
-Add bound A/B/C labels with **A₁**. Their physical font size stays fixed while a panel moves or resizes. Select a label to change its text, family and size, or unbind it. Select characters in the text field and use B/I/superscript/subscript controls for auxiliary rich text. Lines, arrows, rectangles, ellipses and brackets export as native vectors.
+Add bound A/B/C labels with **A₁**. The right-side **TEXT / LABEL** controls set case (`ABC` / `abc` / as typed), font size, family and whole-label style (Regular / Bold / Italic / Bold Italic). Changes apply to the selected label immediately; **Apply style to all labels** updates every label at once, and new labels inherit the current controls. Physical label size stays fixed while a panel moves or resizes. Select characters in the text field and use B/I/superscript/subscript controls for per-character rich text. Lines, arrows, rectangles, ellipses and brackets export as native vectors.
 
 **Save project** downloads a `.figureclean` ZIP containing the canonical JSON and copied original PDFs. **Open** restores it without external asset paths. The server also autosaves under `.figureclean-work/composer-web/`; the browser remembers the last local project ID. Back up project downloads: browser storage is not a portable backup. Undo/redo records transactions, not individual mouse moves. This local workspace persists until removed by its owner; it is not cloud storage.
 
@@ -70,7 +70,7 @@ figureclean composer --port 8765
 
 右侧可设置字体、最小字号、描边和允许增高的科研布局优化。布局不可行会明确报错。后台始终从原始场景重新计算，过期请求不会覆盖新的参数；返回的新高度会同步到画布。数据区域对齐依赖可靠识别，不把 PDF 页面边框当作坐标轴。
 
-点击 **A₁** 添加绑定的 A/B/C 标签，标签字号不随 panel 缩放。可以独立修改、拖动、解除绑定；在文字输入框选择字符后，可设置粗体、斜体、上下标。线段、箭头、矩形、椭圆和括号输出为原生矢量。
+点击 **A₁** 添加绑定的 A/B/C 标签，标签字号不随 panel 缩放。右侧 **TEXT / LABEL** 可设置大小写（`ABC` / `abc` / 按输入）、字号、字体和整体样式（Regular / Bold / Italic / Bold Italic）；修改立即作用于所选标签，**Apply style to all labels** 一次更新全部标签，新增标签继承当前控件设置。也可以独立拖动、解除绑定；在文字输入框选择字符后，可设置粗体、斜体、上下标等逐字符样式。线段、箭头、矩形、椭圆和括号输出为原生矢量。
 
 **Save project** 下载包含项目 JSON 和原始 PDF 副本的 `.figureclean` 文件；**Open** 可重新打开。后台在 `.figureclean-work/composer-web/` 自动保存，浏览器记住最近项目；请另外下载项目文件作为备份。本地工作目录由用户管理，不上传云端。撤销重做以操作为单位，一次拖动只有一条记录。
 
@@ -83,9 +83,9 @@ Python API 与网页共享 pt 坐标模型，72/25.4 pt = 1 mm，页码从 1 开
 
 ### Resizing and panel typography / 缩放与图内字体
 
-Drag a corner handle or enter W/H to resize the selected panel proportionally. Text, superscripts, subscripts and strokes scale together, including typography already applied. The formatting reference width is saved in the project; resizing does not repeat layout optimization at a different width. Right-side **Panel Typography → Apply selected** separately changes font family, size, minimum/maximum size, weight and color at the current width. Existing italic styles and script ratios remain preserved by the typography adapter. Apply all affects every panel.
+Drag a corner handle or enter W/H to resize the selected panel proportionally. Text, superscripts, subscripts and strokes scale together, including typography already applied. Resizing only updates the canonical geometry and marks the panel as pending; it does not start backend processing. Click **Panel Typography → Apply selected** to regenerate the preview and apply font family, size, minimum/maximum size, weight and color at the current width. Apply all affects every panel. Existing italic styles and script ratios remain preserved by the typography adapter.
 
-拖动角点或输入 W/H 可等比例改变所选子图尺寸。文字、上下标、线宽及已应用的字体设置一起缩放。项目保存字体调整时的参考宽度，后续整图缩放不会按新宽度重新优化内部布局。右侧 **Panel Typography → Apply selected** 单独设置当前宽度下的字体、字号、最小/最大字号、字重和颜色。字体适配器继续保留原有斜体及上下标比例；Apply all 应用于全部子图。
+拖动角点或输入 W/H 可等比例改变所选子图尺寸。文字、上下标、线宽及已应用的字体设置一起缩放。缩放只更新版面几何并把子图标记为待应用，不会立即启动后端处理。随后点击 **Panel Typography → Apply selected** 才会重建预览，并在当前宽度下应用字体、字号、最小/最大字号、字重和颜色；Apply all 应用于全部子图。字体适配器继续保留原有斜体及上下标比例。
 
 
 ### Visible selection lock / 选中框锁定状态

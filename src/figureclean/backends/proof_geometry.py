@@ -21,7 +21,7 @@ from lxml import etree
 from PIL import Image, ImageChops
 import pymupdf
 
-from .native_ai import match_logical_svg
+from .native_ai import match_logical_svg, restore_log_fc_tokens
 from ..text.font_index import ALIAS_CANDIDATES, GENERIC_FALLBACKS
 from ..text.glyph_parser import parse_glyphs
 from ..text.standard_fonts import normalize_basefont
@@ -142,8 +142,10 @@ def configured_text(obj, catalog, family=None, minimum=None, maximum=None):
         run.font_size = g.font_size
         run.baseline_shift *= ratio
         if family:
-            source_key = g.font_name if g.font_name in catalog.fonts else catalog.find_face(
-                g.font_name, g.unicode_text
+            source_key = (
+                g.font_name
+                if g.font_name in catalog.fonts
+                else catalog.find_face(g.font_name, g.unicode_text)
             )
             source = catalog.fonts.get(source_key)
             if source is None:
@@ -196,7 +198,9 @@ def resolve_missing_fonts(obj, catalog, family, styles, policy=None):
         family_faces = sorted(
             name
             for name, face in catalog.fonts.items()
-            if font_family(face).casefold() == family.casefold() and font_style(face) == style and covers(face)
+            if font_family(face).casefold() == family.casefold()
+            and font_style(face) == style
+            and covers(face)
         )
         if policy.strategy == "user_selected_font":
             candidates = family_faces
@@ -369,9 +373,7 @@ def fold_image_masks(root):
             continue
         if m.get("transform") or m.get("mask") or m.get("filter"):
             continue
-        mask_style = dict(
-            part.split(":", 1) for part in (m.get("style") or "").split(";") if ":" in part
-        )
+        mask_style = dict(part.split(":", 1) for part in (m.get("style") or "").split(";") if ":" in part)
         if set(mask_style) - {"image-rendering"}:
             continue
         if any(
@@ -576,6 +578,7 @@ def adapt(
     timings["parse_glyphs"] = round(time.perf_counter() - mark, 4)
     mark = time.perf_counter()
     objects, failures = match_logical_svg(logical_svg, glyphs)
+    objects, logical_repairs = restore_log_fc_tokens(objects, glyphs)
     timings["match_logical_svg"] = round(time.perf_counter() - mark, 4)
     membership = [g.id for obj in objects for g in obj.glyphs]
     used = set(membership)
@@ -590,6 +593,10 @@ def adapt(
         )
         raise ValueError(f"Incomplete SI membership: {details}")
     root = etree.parse(str(logical_svg)).getroot()
+    for repair in logical_repairs:
+        for ident in repair["members"][1:]:
+            for node in root.xpath("//*[@id=$ident]", ident=ident):
+                node.getparent().remove(node)
     mark = time.perf_counter()
     catalog = FontCatalog(font_paths)
     timings["font_catalog"] = round(time.perf_counter() - mark, 4)
@@ -625,6 +632,7 @@ def adapt(
         texts=[],
         graphics=[],
         conversions=[],
+        logical_repairs=logical_repairs,
         font_substitutions=[],
         font_style_conflicts=style_conflicts,
         font_style_inferred=font_style_inferred,

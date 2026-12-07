@@ -164,21 +164,56 @@
           ><input id="optimize" type="checkbox" checked /> Optimize layout · allow
           taller panel</label
         >
+        <label>Scientific annotations
+          <select id="annotation-mode">
+            <option value="preserve">Preserve annotations</option>
+            <option value="smart" selected>Smart annotation adjustment</option>
+            <option value="full">Full annotation rearrangement</option>
+          </select>
+        </label>
+        <small>Only confidently bound labels may move. Data endpoints stay fixed.</small>
+        <details><summary>Annotation controls</summary>
+          <select id="annotation-id"><option value="">Apply first to inspect annotations</option></select>
+          <label><input type="checkbox" id="annotation-handles" /> Show draggable annotation bounds</label>
+          <button id="annotation-lock">Toggle selected annotation lock</button>
+          <div class="row"><label>Target X · source pt<input id="annotation-target-x" type="number" step="0.1" /></label>
+          <label>Target Y · source pt<input id="annotation-target-y" type="number" step="0.1" /></label></div>
+          <button id="annotation-bind">Set explicit target</button>
+          <button id="annotation-reoptimize">Re-optimize selected neighborhood</button>
+          <small>Drag bounds to preview the leader; release to rebuild editable text. Targets use original PDF coordinates.</small>
+        </details>
         <div class="row">
           <button id="apply">Apply selected</button
           ><button id="apply-all">Apply all</button>
         </div>
         <h2>TEXT / LABEL</h2>
         <input id="label-text" placeholder="Selected label text" />
+        <div class="fields">
+          <label>Case<select id="label-case">
+            <option value="upper">ABC</option>
+            <option value="lower">abc</option>
+            <option value="asis">As typed</option>
+          </select></label>
+          <label>Size · pt<input id="label-size" type="number" min="1" step="0.5" value="8" /></label>
+          <label>Font<input id="label-font" placeholder="Arial" /></label>
+          <label>Style<select id="label-style">
+            <option value="">Original</option>
+            <option value="normal">Regular</option>
+            <option value="bold">Bold</option>
+            <option value="italic">Italic</option>
+            <option value="bold-italic">Bold Italic</option>
+          </select></label>
+        </div>
         <div class="row">
           <button data-text-style="bold">B</button
           ><button data-text-style="italic">I</button
           ><button data-text-style="super">x²</button
           ><button data-text-style="sub">x₂</button>
         </div>
-        <small>Select characters in the text field, then apply a style.</small>
+        <small>Select characters in the text field, then apply a character style. The controls above apply to the whole selected label immediately.</small>
         <div class="row">
           <button id="label-edit">Update text</button
+          ><button id="label-style-all">Apply style to all labels</button
           ><button id="unbind">Unbind</button>
         </div>
         <h2>ALIGN / DISTRIBUTE</h2>

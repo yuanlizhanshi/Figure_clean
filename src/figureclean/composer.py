@@ -306,6 +306,8 @@ class FigureComposer:
             + Path(__file__).read_bytes()
             + Path(__file__).with_name("layout.py").read_bytes()
             + Path(__file__).with_name("scaling.py").read_bytes()
+            + Path(__file__).with_name("annotations.py").read_bytes()
+            + Path(__file__).with_name("annotation_adapter.py").read_bytes()
             + json.dumps([(f["postscript"], f["sha256"]) for f in catalog.audit]).encode()
         ).hexdigest()[:24]
         folder = base / variant
@@ -522,9 +524,13 @@ class FigureComposer:
             )
             advance = 0
             angle = math.radians(shape.get("rotation_deg", 0))
+            default_weight = shape.get("font_weight", "normal")
+            default_style = shape.get("font_style", "normal")
             for part in shape.get("runs", [dict(text=shape.get("text", "A"))]):
-                style = (2 if part.get("style") == "italic" else 0) | (
-                    1 if part.get("weight") == "bold" else 0
+                part_style = part.get("style", default_style) or "normal"
+                part_weight = part.get("weight", default_weight) or "normal"
+                style = (2 if part_style == "italic" else 0) | (
+                    1 if part_weight == "bold" else 0
                 )
                 faces = [
                     (ps, f)
@@ -543,7 +549,7 @@ class FigureComposer:
                 finite(shift, "Baseline shift")
                 span.set(
                     "style",
-                    f"font-style:{part.get('style', 'normal')};font-weight:{part.get('weight', 'normal')};font-size:{run_size * PX}px;baseline-shift:{shift * PX}px",
+                    f"font-style:{part_style};font-weight:{part_weight};font-size:{run_size * PX}px;baseline-shift:{shift * PX}px",
                 )
                 for char in part["text"]:
                     glyph = face.getBestCmap().get(ord(char))
@@ -629,10 +635,42 @@ def scale_formatted_panel(target, result, factor):
             return value * factor
         return value
 
+    annotation_seen = set()
+
+    def annotation_dimensions(value):
+        if id(value) in annotation_seen:
+            return
+        annotation_seen.add(id(value))
+        for key in ("moves", "final_boxes"):
+            if key in value:
+                value[key] = {k: multiply(v) for k, v in value[key].items()}
+        for record in value.get("graph", []):
+            for key in ("bbox", "reference_bbox", "panel_bounds", "target", "leader_points", "data_offset"):
+                if record.get(key) is not None:
+                    record[key] = multiply(record[key])
+            record["data_scale"] *= factor
+        for key in ("before", "after", "annotation_conflicts_before", "annotation_conflicts_after"):
+            for row in value.get(key, []):
+                for area_key in ("reference_area_pt2", "area_pt2", "excess_area_pt2"):
+                    if area_key in row:
+                        row[area_key] *= factor**2
+        for key in ("before_excess_area_pt2", "after_excess_area_pt2"):
+            if key in value:
+                value[key] *= factor**2
+        for key in ("mean_displacement_pt", "max_displacement_pt", "data_endpoint_error_pt"):
+            if key in value:
+                value[key] *= factor
+        for record in value.get("updated_leaders", {}).values():
+            for key in ("data_endpoint", "text_endpoint"):
+                record[key] = multiply(record[key])
+
     def dimensions(value):
         if isinstance(value, dict):
             for key, item in value.items():
                 if key in ("configs", "original_size_pt", "original_body_size_pt"):
+                    continue
+                if key == "annotation_layout":
+                    annotation_dimensions(item)
                     continue
                 if key.endswith("_pt") or key in ("data_bounds", "text_bounds"):
                     value[key] = multiply(item)

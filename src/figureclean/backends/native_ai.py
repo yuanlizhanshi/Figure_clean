@@ -1,16 +1,79 @@
 """Conservative SI logical-group to original content-order glyph correspondence.
 
-This adapter does not infer text groups. SI supplies their exact membership and
-order. Repeated strings are resolved using SVG spatial anchors. Unsupported
-noncontiguous source sequences are reported, never destructively guessed.
+SI supplies text membership and order. A separate bounded repair joins adjacent
+log/base/FC tokens only when original glyph provenance and script geometry agree.
+Repeated strings use SVG spatial anchors. Unsupported noncontiguous sequences
+are reported, never destructively guessed.
 """
 
 import json
 from pathlib import Path
 import math
 import re
+from dataclasses import replace
 from lxml import etree
 from ..text.native_models import RichTextObject, RichTextRun
+
+
+def restore_log_fc_tokens(objects, source_glyphs):
+    """Repair contiguous log/base/FC source tokens before typography clamps scripts.
+
+    This bounded mathematical-token repair does not cluster unrelated labels.
+    Require contiguous source membership, common direction/style/clip, a smaller
+    lowered base, and adjacent glyph geometry. Ambiguous matches remain intact.
+    """
+    order = {g.id: i for i, g in enumerate(source_glyphs)}
+    ordered = sorted(objects, key=lambda obj: order[obj.glyphs[0].id])
+    removed, replacements, repairs = set(), {}, []
+    for head, base, tail in zip(ordered, ordered[1:], ordered[2:]):
+        if head.text != "log" or not re.fullmatch(r"[0-9]+", base.text) or tail.text != "FC":
+            continue
+        group = head.glyphs + base.glyphs + tail.glyphs
+        indices = [order[g.id] for g in group]
+        if indices != list(range(indices[0], indices[0] + len(indices))):
+            continue
+        first = group[0]
+        dx, dy = first.direction
+        size = first.font_size
+        if any(
+            g.clip_context != first.clip_context
+            or g.font_name != first.font_name
+            or g.fill != first.fill
+            or g.opacity != first.opacity
+            or math.dist(g.direction, first.direction) > 0.001
+            for g in group
+        ):
+            continue
+        shifts = [(g.origin[0] - first.origin[0]) * dy - (g.origin[1] - first.origin[1]) * dx for g in group]
+        if any(abs(g.font_size / size - 1) > 0.02 for g in head.glyphs + tail.glyphs):
+            continue
+        if any(abs(v) > 0.05 * size for v in shifts[: len(head.glyphs)] + shifts[-len(tail.glyphs) :]):
+            continue
+        if any(
+            not (0.45 <= g.font_size / size <= 0.85 and -0.5 * size <= shift <= -0.05 * size)
+            for g, shift in zip(base.glyphs, shifts[len(head.glyphs) :])
+        ):
+            continue
+        gaps = [
+            (b.origin[0] - a.origin[0]) * dx + (b.origin[1] - a.origin[1]) * dy - (a.advance_width or 0)
+            for a, b in zip(group, group[1:])
+        ]
+        if any(gap < -0.25 * size or gap > 0.6 * size for gap in gaps):
+            continue
+        replacements[head.id] = replace(
+            head,
+            text="".join(g.unicode_text for g in group),
+            glyphs=group,
+            runs=[
+                RichTextRun(g.unicode_text, g.font_name, g.font_size, shift, g.fill)
+                for g, shift in zip(group, shifts)
+            ],
+            glyph_positions=[g.origin for g in group],
+            source_glyph_ids=[g.id for g in group],
+        )
+        removed.update((base.id, tail.id))
+        repairs.append(dict(id=head.id, members=[head.id, base.id, tail.id], kind="contiguous_log_base_FC"))
+    return [replacements.get(obj.id, obj) for obj in objects if obj.id not in removed], repairs
 
 
 def _source_span_is_local(group):

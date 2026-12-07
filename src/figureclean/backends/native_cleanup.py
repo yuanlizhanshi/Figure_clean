@@ -115,6 +115,8 @@ def clear_clip(node):
     }
     if style:
         node.set("style", ";".join(f"{k}:{v}" for k, v in style.items()))
+    else:
+        node.attrib.pop("style", None)
 
 
 def path_data(shape):

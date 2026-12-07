@@ -221,3 +221,39 @@ def verify_marker_paints(page, expected_centers, expected_rgba, tolerance_pt=0.0
         color_tolerance=color_tolerance,
         scope="Marker RGB and effective fill alpha; overlap compositing requires a separate visual check",
     )
+
+
+def visible_path_bounds(page):
+    """Bound path centerlines/fills in their real PDF clipping contexts.
+
+    PDF drawing rectangles include off-clip geometry. Compare them with the
+    clipped SVG evidence only after applying the active nested scissors. This
+    does not replace the original curves or weaken their separate shape audit.
+    """
+    bounds = []
+    clips = {}
+    for drawing in page.get_drawings(extended=True):
+        level = drawing.get("level", 0)
+        clips = {depth: value for depth, value in clips.items() if depth < level}
+        if drawing["type"] == "clip":
+            if drawing.get("scissor") is not None:
+                clips[level] = list(drawing["scissor"])
+            continue
+        if drawing["type"] == "group" or drawing.get("rect") is None:
+            continue
+        rect = list(drawing["rect"])
+        for clip in clips.values():
+            intersection = [
+                max(rect[0], clip[0]),
+                max(rect[1], clip[1]),
+                min(rect[2], clip[2]),
+                min(rect[3], clip[3]),
+            ]
+            # Zero-area bounds are legitimate stroked horizontal/vertical paths.
+            rect = (
+                intersection
+                if intersection[0] <= intersection[2] and intersection[1] <= intersection[3]
+                else list(clip)
+            )
+        bounds.append(rect)
+    return bounds

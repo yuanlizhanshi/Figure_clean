@@ -798,3 +798,85 @@ def test_conflict_report_is_model_specific_and_does_not_resize_input(tmp_path):
     assert diagnosis["size_estimate"]["requires_user_authorization"]
     assert path.read_bytes() == before
     assert result["final_size_pt"] == [60, 60]
+
+
+def test_partial_axis_backdrops_do_not_exclude_marginal_plots_and_headers():
+    with pymupdf.open() as doc:
+        page = doc.new_page(width=400, height=200)
+        frames = [[23, 49, 151, 174], [223, 49, 351, 174]]
+        for i, frame in enumerate(frames):
+            page.draw_rect([i * 200, 49, i * 200 + 151, 200], fill=(1, 1, 1))
+            page.draw_rect(frame)
+        panels = detect_panels(doc.tobytes(), LayoutConfig(panels=frames))
+    assert [p["original_panel_bounds"] for p in panels] == [[0, 0, 200, 200], [200, 0, 400, 200]]
+    from figureclean.layout import owner
+
+    assert owner([23, 2, 45, 10], panels)["id"] == panels[0]["id"]
+    assert owner([352, 90, 380, 110], panels)["id"] == panels[1]["id"]
+
+
+def test_dual_axis_titles_attach_to_axes_across_inferred_cell_boundary():
+    """A right title may lie inside the next inferred grid cell."""
+    from figureclean.layout import axis_title_owner, owner
+
+    panels = [
+        dict(
+            id="left",
+            original_panel_bounds=[0, 0, 215, 220],
+            original_data_bounds=[28, 26, 206, 196],
+            y_ticks=[{}],
+            right_y_ticks=[{}],
+        ),
+        dict(
+            id="right",
+            original_panel_bounds=[215, 0, 450, 220],
+            original_data_bounds=[252, 26, 430, 196],
+            y_ticks=[{}],
+            right_y_ticks=[{}],
+        ),
+    ]
+    right_title = [217, 66, 224, 157]
+    left_title = [232, 88, 238, 135]
+    assert owner(right_title, panels)["id"] == "right"
+    assert axis_title_owner(right_title, -90, panels)["id"] == "left"
+    assert axis_title_owner(left_title, -90, panels)["id"] == "right"
+    assert axis_title_owner(right_title, 0, panels) is None
+    assert axis_title_owner([226, 80, 232, 120], -90, panels) is None
+
+
+def test_vertical_in_plot_annotation_is_not_reassigned_to_neighbor_axis():
+    from figureclean.layout import axis_title_owner
+
+    panels = [
+        dict(original_data_bounds=[0, 0, 100, 100], y_ticks=[{}], right_y_ticks=[{}]),
+        dict(original_data_bounds=[120, 0, 220, 100], y_ticks=[{}], right_y_ticks=[{}]),
+    ]
+    assert axis_title_owner([85, 20, 90, 80], -90, panels) is None
+
+
+def test_implicit_spacing_compacts_without_relaxing_fonts_or_width(tmp_path):
+    path, scene, result, pdf = fixture_scene(tmp_path, cols=2, width=90)
+    sizes = [t["sizes_pt"][:] for t in result["texts"]]
+    report = optimize_scene(path, scene, result, pdf, LayoutConfig())
+    assert report["status"] == "feasible"
+    assert report["spacing_adjustment"]["compacted"]
+    assert result["final_size_pt"][0] == pytest.approx(90)
+    assert [t["sizes_pt"] for t in result["texts"]] == sizes
+    assert report["remaining_collisions"] == 0
+
+
+def test_explicit_minimum_spacing_is_never_relaxed(tmp_path):
+    path, scene, result, pdf = fixture_scene(tmp_path, cols=2, width=90)
+    source, before = path.read_bytes(), copy.deepcopy(result)
+    with pytest.raises(LayoutInfeasible):
+        optimize_scene(path, scene, result, pdf, LayoutConfig(min_text_gap_pt=1.5))
+    assert path.read_bytes() == source
+    assert result == before
+
+
+def test_tick_clearance_uses_ink_tiers_without_lowering_gap():
+    from figureclean.layout import horizontal_tick_separation
+
+    a = dict(bounds=[0, 0, 10, 10], ink_boxes=[[0, 6, 4, 10], [6, 0, 10, 4]])
+    b = dict(bounds=[0, 0, 10, 10], ink_boxes=[[0, 6, 4, 10], [6, 0, 10, 4]])
+    assert horizontal_tick_separation(a, b, 1) == pytest.approx(5)

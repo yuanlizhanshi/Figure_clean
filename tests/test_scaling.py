@@ -346,3 +346,140 @@ def test_flattener_center_alignment_is_not_original_design_intent(prepared, tmp_
     )
     assert result["texts"][0]["anchor_kind"] != "center"
     assert result["texts"][0]["anchor_confidence"] < 0.9
+
+
+@pytest.mark.parametrize("axis", ["x", "y"])
+def test_numeric_ticks_without_matched_frame(axis):
+    from figureclean.scaling import infer_tick_anchor
+
+    bounds = ([20, 40, 20, 42], [50, 40, 50, 42]) if axis == "x" else ([40, 20, 42, 20], [40, 50, 42, 50])
+    scene = {"graphics": [{"pdf_source": {"bounds": b, "stroke": [0, 0, 0], "fill": None}} for b in bounds]}
+    record = {
+        "logical": {
+            "text": "10−1.5",
+            "glyphs": [
+                {"origin": [15, 49] if axis == "x" else [28, 22], "direction": [1, 0], "font_size": 4}
+            ],
+        }
+    }
+    box = [0, -6, 10, 0]
+    match = infer_tick_anchor(record, scene, box, 10)
+    assert match == (axis, list(bounds[0]))
+    # An isolated leader-like line is insufficient evidence for a tick series.
+    assert infer_tick_anchor(record, {"graphics": scene["graphics"][:1]}, box, 10) is None
+    record["logical"]["text"] = "GENE1"
+    assert infer_tick_anchor(record, scene, box, 10) is None
+
+
+@pytest.mark.parametrize("axis", ["x", "y"])
+def test_rich_tick_alignment_when_font_grows(prepared, axis):
+    from figureclean.scaling import local_layout, tick_anchor
+
+    _, _, catalog = prepared
+    root = etree.Element(f"{{{SVG}}}text")
+    etree.SubElement(root, f"{{{SVG}}}tspan", style=f"font-size:{4 * PX}px").text = "10"
+    etree.SubElement(
+        root, f"{{{SVG}}}tspan", style=f"font-size:{2.8 * PX}px;baseline-shift:{2 * PX}px"
+    ).text = "−1.5"
+    faces = ["ArialMT", "ArialMT"]
+    b, w, _ = local_layout(root, faces, catalog)
+    before = tick_anchor(axis, root, faces, catalog, b, w)
+    grown = copy.deepcopy(root)
+    grown[0].set("style", f"font-size:{8 * PX}px")
+    grown[1].set("style", f"font-size:{5.6 * PX}px;baseline-shift:{4 * PX}px")
+    b2, w2, _ = local_layout(grown, faces, catalog)
+    after = tick_anchor(axis, grown, faces, catalog, b2, w2)
+    offset = [a - b for a, b in zip(before, after)]
+    if axis == "x":
+        assert w2 / 2 + offset[0] == pytest.approx(w / 2)
+        assert b2[1] + offset[1] == pytest.approx(b[1])
+    else:
+        assert w2 + offset[0] == pytest.approx(w)
+        # Body center, rather than the superscript-inflated rich-text box, stays fixed.
+        assert after[1] + offset[1] == pytest.approx(before[1])
+        assert after[1] != pytest.approx((b2[1] + b2[3]) / 2)
+
+
+@pytest.mark.parametrize("axis", ["x", "y"])
+def test_normalization_preserves_numeric_tick_attachment(prepared, tmp_path, axis):
+    from figureclean.scaling import local_layout
+
+    source, scene, catalog = prepared
+    record = scene["texts"][0]
+    record["logical"]["text"] = "10−1"
+    record["source_text_anchor"] = None
+    node = etree.parse(str(source)).getroot()[0]
+    b, w, _ = local_layout(node, [g["font"] for g in record["geometry"]], catalog)
+    ox, oy = record["logical"]["glyphs"][0]["origin"]
+    if axis == "x":
+        bx, by = ox + w / 2, oy + b[1] - 3
+        ticks = [[bx, by, bx, by + 1], [bx + 40, by, bx + 40, by + 1]]
+    else:
+        bx, by = ox + b[2] + 2, oy - 2
+        ticks = [[bx, by, bx + 1, by], [bx, by + 40, bx + 1, by + 40]]
+    scene["graphics"] = [
+        {"id": "axis", "pdf_source": {"bounds": t, "stroke": [0, 0, 0], "fill": None}} for t in ticks
+    ]
+    reference = normalize_scene(
+        source, scene, tmp_path / "ref.svg", ScaleConfig(), TypographyConfig(), StrokeConfig(), catalog
+    )
+    result = normalize_scene(
+        source,
+        scene,
+        tmp_path / "large.svg",
+        ScaleConfig(),
+        TypographyConfig(min_font_size_pt=20),
+        StrokeConfig(),
+        catalog,
+    )
+    before, after = reference["texts"][0], result["texts"][0]
+    assert after["anchor_kind"] == "tick-" + axis
+    assert after["anchor_pt"] == pytest.approx(before["anchor_pt"])
+    assert after["tick_reference_bounds_pt"] == before["tick_reference_bounds_pt"]
+    assert after["final_body_size_pt"] == 20
+
+
+def test_repaired_log_base_scales_as_script_not_independent_minimum(prepared, tmp_path):
+    from dataclasses import replace
+    from figureclean.backends.native_ai import restore_log_fc_tokens
+    from test_proof_geometry import logical
+
+    _, _, catalog = prepared
+    original = logical("log2FC", [10, 10, 10, 7, 10, 10], [0, 0, 0, -2, 0, 0])
+    for glyph in original.glyphs:
+        glyph.advance_width = 6.013
+    parts = [
+        replace(
+            original,
+            id=name,
+            text="".join(g.unicode_text for g in original.glyphs[a:b]),
+            glyphs=original.glyphs[a:b],
+        )
+        for name, a, b in [("head", 0, 3), ("base", 3, 4), ("tail", 4, 6)]
+    ]
+    objects, _ = restore_log_fc_tokens(parts, original.glyphs)
+    node, audit = text_node(objects[0], catalog)
+    root = etree.Element(f"{{{SVG}}}svg", width="100pt", height="100pt", viewBox=f"0 0 {100 * PX} {100 * PX}")
+    root.append(node)
+    source = tmp_path / "log.svg"
+    etree.ElementTree(root).write(str(source))
+    scene = dict(
+        page_size=[100, 100],
+        graphics=[],
+        texts=[dict(id="head", logical=asdict(objects[0]), geometry=audit, original_svg_attributes={})],
+    )
+    result = normalize_scene(
+        source,
+        scene,
+        tmp_path / "normalized.svg",
+        ScaleConfig(),
+        TypographyConfig(min_font_size_pt=20),
+        StrokeConfig(),
+        catalog,
+    )
+    assert len(result["texts"]) == 1
+    assert result["texts"][0]["text"] == "log2FC"
+    assert result["texts"][0]["sizes_pt"] == pytest.approx([20, 20, 20, 14, 20, 20])
+    out = etree.parse(str(tmp_path / "normalized.svg"))
+    spans = out.xpath('//*[local-name()="tspan"]')
+    assert float(properties(spans[3])["baseline-shift"].removesuffix("px")) / PX == pytest.approx(-4)

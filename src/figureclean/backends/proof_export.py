@@ -57,7 +57,7 @@ def run(command, env, stage="native command"):
         raise ExportError(code, stage, f"{Path(command[0]).name} failed: {detail}")
 
 
-def native_check(path, expected):
+def native_records(path):
     with pikepdf.open(path) as pdf:
         private = pdf.pages[0].PieceInfo.Illustrator.Private
         keys = sorted(
@@ -69,11 +69,28 @@ def native_check(path, expected):
     if not packed.startswith(marker):
         raise ValueError("Missing native Illustrator records")
     native = zstandard.ZstdDecompressor().decompress(packed[len(marker) :], max_output_size=512_000_000)
+    return native
+
+
+def native_structure(path):
+    """Count native grouping and masking operators, excluding text payloads."""
+    records = native_records(path)
+    lines = [line.strip() for line in records.splitlines()]
+    return dict(
+        group_count=lines.count(b"u"),
+        clipping_mask_count=lines.count(b"W"),
+        opacity_mask_count=records.count(b"(AI9_Mask)"),
+    )
+
+
+def native_check(path, expected):
+    native = native_records(path)
     count = native.count(b"/AI11Text :")
     if count != expected:
         raise ValueError(f"Native frame count mismatch: {count} != {expected}")
     return {
         "native_text_records": count,
+        "native_structure": native_structure(path),
         "cleanup": json.loads(Path(path).with_suffix(".cleanup.json").read_text())
         if Path(path).with_suffix(".cleanup.json").exists()
         else None,
