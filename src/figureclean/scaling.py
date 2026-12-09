@@ -84,6 +84,7 @@ class ScaleConfig:
 @dataclass
 class TypographyConfig:
     mode: str = "proportional"
+    spacing_mode: str = "natural"
     target_font_size_pt: float = 8
     font_scale: float = 1
     min_font_size_pt: float | None = None
@@ -104,6 +105,8 @@ class TypographyConfig:
     def __post_init__(self):
         if self.mode not in {"proportional", "preserve", "target", "relative", "mapping", "preset"}:
             raise ValueError("Unknown typography mode")
+        if self.spacing_mode not in {"natural", "preserve"}:
+            raise ValueError("Spacing mode must be natural or preserve")
         positive(self.target_font_size_pt, "Font size")
         positive(self.font_scale, "Font scale")
         for name in ("min_font_size_pt", "max_font_size_pt"):
@@ -500,6 +503,11 @@ def normalize_scene(source, scene, output, scale_config, typography, stroke, cat
             if selected and typography.text_color:
                 values["fill"] = typography.text_color
             set_properties(span, **values)
+        spacing_audit = dict(mode=typography.spacing_mode, changes=[], skipped=[])
+        if selected and typography.spacing_mode == "natural":
+            from .text.spacing import normalize_spacing
+
+            spacing_audit = normalize_spacing(node, new_faces, catalog)
         new_bbox, new_width, local_origins, ink_boxes = local_layout(
             node, new_faces, catalog, include_boxes=True
         )
@@ -537,6 +545,13 @@ def normalize_scene(source, scene, output, scale_config, typography, stroke, cat
                 original_body_size_pt=base,
                 final_body_size_pt=target,
                 bbox_pt=new_boxes[-1],
+                glyph_ink_offsets_pt=[
+                    [
+                        v - expected[0][i % 2]
+                        for i, v in enumerate(global_box(b, new_origin, direction, scale, offset))
+                    ]
+                    for b in ink_boxes
+                ],
                 ink_offsets_pt=[
                     [
                         v - expected[0][i % 2]
@@ -552,7 +567,9 @@ def normalize_scene(source, scene, output, scale_config, typography, stroke, cat
                 original_scaled_origins_pt=[
                     [v * scale + off for v, off in zip(g["origin"], offset)] for g in glyphs
                 ],
-                intentional_change=not math.isclose(ratio, 1)
+                spacing=spacing_audit,
+                intentional_change=bool(spacing_audit["changes"])
+                or not math.isclose(ratio, 1)
                 or faces != new_faces
                 or bool(typography.text_color),
                 rich_runs=len({(g["font"], g["size"], g["baseline_shift"]) for g in record["geometry"]}),

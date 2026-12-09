@@ -166,3 +166,33 @@ def test_backend_file_digest_invalidates_after_edit(tmp_path):
     assert _file_digest(*key()) == first
     path.write_text("two")
     assert _file_digest(*key()) != first
+
+
+def test_expanded_preview_reconciliation_does_not_scale_fonts_twice(tmp_path):
+    from figureclean.composer import reconcile_panel_width
+
+    target = tmp_path / "expanded.svg"
+    target.write_text('<svg xmlns="http://www.w3.org/2000/svg"><text font-size="8">Ab</text></svg>')
+    original = dict(
+        final_size_pt=[120, 80], texts=[dict(sizes_pt=[8, 5.6], expected_origins_pt=[[10, 20], [15, 17]])]
+    )
+    initial = copy.deepcopy(original)
+    reconcile_panel_width(target, initial, 100, 100)
+    assert initial == original
+    reconciled = copy.deepcopy(original)
+    reconcile_panel_width(target, reconciled, 120, 100)
+    assert reconciled == original
+    resized = copy.deepcopy(original)
+    reconcile_panel_width(target, resized, 60, 100)
+    assert resized["final_size_pt"] == [60, 40]
+    assert resized["texts"][0]["sizes_pt"] == [4, 2.8]
+
+
+def test_composition_overlap_warning_accounts_for_rotation_and_visibility():
+    from figureclean.composer import panel_overlap_warnings
+
+    a = dict(id="a", x_pt=0, y_pt=0, width_pt=10, height_pt=10)
+    b = dict(id="b", x_pt=15, y_pt=0, width_pt=10, height_pt=10, rotation_deg=90)
+    assert panel_overlap_warnings([a, b])[0]["area_pt2"] == pytest.approx(50)
+    b["visible"] = False
+    assert panel_overlap_warnings([a, b]) == []

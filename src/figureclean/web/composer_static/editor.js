@@ -836,10 +836,16 @@ async function recomputePanel(id) {
     live.height_pt = r.size[1];
     previews[id] = r.preview;
     metadata[id] = r;
+    if (r.warnings?.length) {
+      const dialog = document.getElementById("tick-warning");
+      dialog.querySelector("p").textContent = r.warnings.join("\n");
+      if (!dialog.open) dialog.showModal();
+    }
     commit();
     await render();
     status(
       "Panel ready · vector export preserved" +
+        (r.warnings?.length ? " · " + r.warnings.join(" · ") : "") +
         ((r.annotation_layout?.remaining_new_or_worsened ?? r.layout?.new_text_overlaps?.length) || 0
           ? ` · Warning: ${r.annotation_layout?.remaining_new_or_worsened ?? r.layout.new_text_overlaps.length} new/worsened text overlaps`
           : ""),
@@ -1379,6 +1385,11 @@ $("export").onclick = safe(async () => {
     const image = document.createElement("img");
     image.src = r.preview;
     $("result-body").append(image);
+    if (r.warnings?.length) {
+      const warning = document.createElement("p");
+      warning.textContent = "Warning / 提示: " + r.warnings.join(" · ");
+      $("result-body").append(warning);
+    }
     for (const [label, url, name] of [
       ["Download AI", r.download, "Figure1.ai"],
       ["Diagnostics", r.report, "Figure1.report.json"],
@@ -1390,7 +1401,7 @@ $("export").onclick = safe(async () => {
       $("result-body").append(a);
     }
     $("result").showModal();
-    status("Native AI ready");
+    status(r.warnings?.length ? "Native AI ready · warnings included in report" : "Native AI ready");
   } finally {
     $("export").disabled = false;
   }

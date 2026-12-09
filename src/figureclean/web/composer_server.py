@@ -114,7 +114,10 @@ def submit(fn):
                         raise ValueError("Project changed during export; export the current revision")
                     register_export(current.workspace, name, project)
                 jobs[jid] = dict(
-                    status="done", quality_status="UNVERIFIED", result=result, updated_at=time.time()
+                    status="done",
+                    quality_status=result.get("quality_status", "UNVERIFIED"),
+                    result=result,
+                    updated_at=time.time(),
                 )
         except WorkerCancelled as exc:
             jobs[jid] = dict(
@@ -231,8 +234,9 @@ def export(pid: str, payload: dict):
 
     def work(cancellation):
         name = uuid.uuid4().hex
-        run_operation(obj.workspace, obj.project, "export", name=name, cancel=cancellation)
+        outcome = run_operation(obj.workspace, obj.project, "export", name=name, cancel=cancellation)
         return dict(
+            **outcome,
             _publication=(pid, name, obj.project),
             download=f"/api/projects/{pid}/files/{name}.ai",
             preview=f"/api/projects/{pid}/files/{name}.png",

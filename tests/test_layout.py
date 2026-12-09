@@ -109,7 +109,7 @@ def test_infeasible_does_not_modify_svg(tmp_path):
     path, scene, result, pdf = fixture_scene(tmp_path, width=50, font_size=30)
     original = path.read_bytes()
     with pytest.raises(LayoutInfeasible, match="Current layout model"):
-        optimize_scene(path, scene, result, pdf, LayoutConfig())
+        optimize_scene(path, scene, result, pdf, LayoutConfig(allow_size_expansion=False))
     assert path.read_bytes() == original
 
 
@@ -184,7 +184,7 @@ def test_annotation_ink_is_inset_from_data_border(tmp_path):
     group = root.xpath('//*[@id="figureclean-uniform-scale"]')[0]
     etree.SubElement(group, f"{{{SVG}}}text", id="stat").text = "R=1"
     root.write(str(path))
-    report = optimize_scene(path, scene, result, pdf, LayoutConfig())
+    report = optimize_scene(path, scene, result, pdf, LayoutConfig(allow_overlap_warnings=False))
     entry = next(g for g in report["graph"] if g["id"] == "stat")
     assert entry["final_bbox"][1] >= report["panels"][0]["data_bounds"][1] + 1.5 - 1e-8
     assert 0 < entry["boundary_inset_pt"][1] <= 8
@@ -481,15 +481,16 @@ def test_rotated_multiline_title_keeps_separate_baselines(tmp_path):
     assert report["remaining_collisions"] == 0
 
 
-def test_shared_right_legend_stays_at_parent_level(tmp_path):
+@pytest.mark.parametrize("canvas_width", [260, 100])
+def test_shared_right_legend_stays_at_parent_level(tmp_path, canvas_width):
     path, scene, result, pdf = fixture_scene(tmp_path)
     doc = pymupdf.open(stream=pdf, filetype="pdf")
     doc[0].set_mediabox(pymupdf.Rect(0, 0, 260, 200))
     doc[0].draw_rect([0, 0, 200, 200], fill=(1, 1, 1), overlay=False)
     pdf = doc.tobytes()
     root = etree.parse(str(path))
-    root.getroot().set("width", "260pt")
-    result["final_size_pt"][0] = 260
+    root.getroot().set("width", f"{canvas_width}pt")
+    result["final_size_pt"][0] = canvas_width
     box, origin = [226, 74, 246, 80], [226, 80]
     scene["texts"].append(
         dict(id="shared-label", logical=dict(glyphs=[dict(bbox=box, origin=origin)], rotation=0))
@@ -523,8 +524,13 @@ def test_shared_right_legend_stays_at_parent_level(tmp_path):
     marker = next(g for g in report["graphics"] if g["id"] == "shared-mark")
     assert label["panel"] is None and marker["panel"] is None
     assert label["final_origin"][0] - marker["final_bounds"][2] == pytest.approx(6)
-    assert report["shared_decoration_bounds"][0] > report["panels"][0]["panel_bounds"][2]
-    assert result["final_size_pt"][0] == 260
+    if canvas_width == 260:
+        assert report["shared_decoration_bounds"][0] > report["panels"][0]["panel_bounds"][2]
+    else:
+        assert label["shared_region"] == marker["shared_region"] == "bottom"
+        assert label["final_bbox"][1] > report["panels"][0]["panel_bounds"][3]
+        assert result["warnings"]
+    assert result["final_size_pt"][0] == canvas_width
     assert report["remaining_collisions"] == 0
 
 
@@ -787,7 +793,9 @@ def test_conflict_report_is_model_specific_and_does_not_resize_input(tmp_path):
     path, scene, result, pdf = fixture_scene(tmp_path, width=60, font_size=15)
     before = path.read_bytes()
     with pytest.raises(LayoutInfeasible) as caught:
-        optimize_scene(path, scene, result, pdf, LayoutConfig())
+        optimize_scene(
+            path, scene, result, pdf, LayoutConfig(auto_reduce_tick_fonts=False, allow_size_expansion=False)
+        )
     error = caught.value
     assert error.quality_status == "FAILED"
     diagnosis = error.issues[0]
@@ -869,7 +877,13 @@ def test_explicit_minimum_spacing_is_never_relaxed(tmp_path):
     path, scene, result, pdf = fixture_scene(tmp_path, cols=2, width=90)
     source, before = path.read_bytes(), copy.deepcopy(result)
     with pytest.raises(LayoutInfeasible):
-        optimize_scene(path, scene, result, pdf, LayoutConfig(min_text_gap_pt=1.5))
+        optimize_scene(
+            path,
+            scene,
+            result,
+            pdf,
+            LayoutConfig(min_text_gap_pt=1.5, auto_reduce_tick_fonts=False, allow_overlap_warnings=False),
+        )
     assert path.read_bytes() == source
     assert result == before
 
@@ -880,3 +894,95 @@ def test_tick_clearance_uses_ink_tiers_without_lowering_gap():
     a = dict(bounds=[0, 0, 10, 10], ink_boxes=[[0, 6, 4, 10], [6, 0, 10, 4]])
     b = dict(bounds=[0, 0, 10, 10], ink_boxes=[[0, 6, 4, 10], [6, 0, 10, 4]])
     assert horizontal_tick_separation(a, b, 1) == pytest.approx(5)
+
+
+def test_crowded_ticks_shrink_without_changing_width_or_data_aspect(tmp_path):
+    path, scene, result, pdf = fixture_scene(tmp_path, width=60, font_size=15)
+    report = optimize_scene(path, scene, result, pdf, LayoutConfig())
+    assert report["status"] == "feasible"
+    assert result["final_size_pt"][0] == 60
+    assert result["axis_tick_font_adjustments"]
+    assert report["data_aspect_ratio_error"] < 1e-9
+    assert report["remaining_collisions"] == 0
+    assert all(
+        t["role"] in ("XTickLabel", "YTickLabel", "RightYTickLabel")
+        for t in result["axis_tick_font_adjustments"]
+    )
+
+
+def test_unbound_annotation_overlaps_are_warnings_without_font_reduction(tmp_path):
+    path, scene, result, pdf = fixture_scene(tmp_path)
+    root = etree.parse(str(path))
+    group = root.xpath('//*[@id="figureclean-uniform-scale"]')[0]
+    for ident in ("stat-a", "stat-b"):
+        source = copy.deepcopy(scene["texts"][0])
+        source["id"] = ident
+        source["logical"]["glyphs"] = [dict(origin=[80, 80], bbox=[80, 74, 104, 80])]
+        scene["texts"].append(source)
+        text = copy.deepcopy(result["texts"][0])
+        text.update(
+            id=ident,
+            text="5.31 h",
+            bbox_pt=[80, 74, 104, 80],
+            expected_origins_pt=[[80, 80]],
+            anchor_pt=[80, 80],
+        )
+        result["texts"].append(text)
+        etree.SubElement(group, f"{{{SVG}}}text", id=ident).text = "5.31 h"
+    root.write(str(path))
+    report = optimize_scene(path, scene, result, pdf, LayoutConfig())
+    assert report["remaining_collisions"] > 0
+    assert result["quality_status"] == "PASS_WITH_WARNINGS"
+    assert result["warnings"]
+    assert all(t["sizes_pt"] == [8] for t in result["texts"])
+    assert len(result["texts"]) == 6
+    assert not report["artboard_overflow"]
+    assert result["final_size_pt"][0] == 200
+    assert report["normalized_data_coordinate_error"] == 0
+
+
+def test_authorized_size_expansion_is_reported_and_can_be_disabled(tmp_path):
+    path, scene, result, pdf = fixture_scene(tmp_path, width=40, font_size=15)
+    original_fonts = [t["sizes_pt"][:] for t in result["texts"]]
+    report = optimize_scene(path, scene, result, pdf, LayoutConfig(auto_reduce_tick_fonts=False))
+    assert result["final_size_pt"][0] > 40
+    assert report["size_adjustment"]["original_size_pt"][0] == 40
+    assert result["quality_status"] == "PASS_WITH_WARNINGS"
+    assert [t["sizes_pt"] for t in result["texts"]] == original_fonts
+
+
+@pytest.mark.parametrize("horizontal", [True, False])
+def test_one_axis_bar_chart_has_evidenced_data_region(horizontal):
+    with pymupdf.open() as doc:
+        page = doc.new_page(width=220, height=220)
+        bounds = [30, 30, 190, 170]
+        page.draw_rect(bounds, color=(0, 0, 0))
+        for i, length in enumerate([90, 120, 60]):
+            if horizontal:
+                page.draw_rect([30, 45 + i * 35, 30 + length, 60 + i * 35], color=None, fill=(0.8, 0.2, 0.3))
+            else:
+                page.draw_rect(
+                    [45 + i * 35, 170 - length, 60 + i * 35, 170], color=None, fill=(0.8, 0.2, 0.3)
+                )
+        for tick in [60, 100, 140]:
+            if horizontal:
+                page.draw_line((tick, 170), (tick, 173))
+            else:
+                page.draw_line((27, tick), (30, tick))
+        panels = detect_panels(doc.tobytes(), LayoutConfig())
+    assert len(panels) == 1
+    assert panels[0]["original_data_bounds"] == bounds
+    assert ("horizontal_bar_series" if horizontal else "vertical_bar_series") in panels[0]["evidence"]
+    assert panels[0]["y_ticks" if horizontal else "x_ticks"] == []
+
+
+def test_colored_legend_boxes_do_not_prove_a_bar_axis():
+    with pymupdf.open() as doc:
+        page = doc.new_page(width=220, height=220)
+        page.draw_rect([30, 30, 190, 170], color=(0, 0, 0))
+        for i in range(3):
+            page.draw_rect([50, 45 + i * 35, 65, 60 + i * 35], color=None, fill=(0.8, 0.2, 0.3))
+        for tick in [60, 100, 140]:
+            page.draw_line((tick, 170), (tick, 173))
+        with pytest.raises(LayoutInfeasible, match="No sufficiently supported"):
+            detect_panels(doc.tobytes(), LayoutConfig())

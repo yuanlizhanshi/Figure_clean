@@ -1,7 +1,7 @@
 """Conservative SI logical-group to original content-order glyph correspondence.
 
-SI supplies text membership and order. A separate bounded repair joins adjacent
-log/base/FC tokens only when original glyph provenance and script geometry agree.
+SI supplies text membership and order. A unified continuity pass joins fragments
+only when original glyph provenance, baseline and boundary evidence agree.
 Repeated strings use SVG spatial anchors. Unsupported noncontiguous sequences
 are reported, never destructively guessed.
 """
@@ -15,65 +15,154 @@ from lxml import etree
 from ..text.native_models import RichTextObject, RichTextRun
 
 
-def restore_log_fc_tokens(objects, source_glyphs):
-    """Repair contiguous log/base/FC source tokens before typography clamps scripts.
+def restore_text_continuity(objects, source_glyphs):
+    """Repair SI fragment boundaries from source continuity and geometric evidence.
 
-    This bounded mathematical-token repair does not cluster unrelated labels.
-    Require contiguous source membership, common direction/style/clip, a smaller
-    lowered base, and adjacent glyph geometry. Ambiguous matches remain intact.
+    This is a conservative post-pass over existing logical groups, not a new
+    parser or a nearest-neighbour text clusterer. No glyphs or spaces are added.
     """
+    from statistics import median
+
     order = {g.id: i for i, g in enumerate(source_glyphs)}
     ordered = sorted(objects, key=lambda obj: order[obj.glyphs[0].id])
-    removed, replacements, repairs = set(), {}, []
-    for head, base, tail in zip(ordered, ordered[1:], ordered[2:]):
-        if head.text != "log" or not re.fullmatch(r"[0-9]+", base.text) or tail.text != "FC":
-            continue
-        group = head.glyphs + base.glyphs + tail.glyphs
+    replacements, removed, repairs = {}, set(), []
+    operators = set("=<>≤≥±+−−*/×÷:,;")
+    opening, closing = set("([{“"), set(")]}”")
+
+    def evidence(left, right):
+        group = left.glyphs + right.glyphs
         indices = [order[g.id] for g in group]
         if indices != list(range(indices[0], indices[0] + len(indices))):
-            continue
+            return None
         first = group[0]
         dx, dy = first.direction
-        size = first.font_size
         if any(
-            g.clip_context != first.clip_context
-            or g.font_name != first.font_name
+            g.page != first.page
+            or g.clip_context != first.clip_context
             or g.fill != first.fill
             or g.opacity != first.opacity
+            or g.resource_scope != first.resource_scope
             or math.dist(g.direction, first.direction) > 0.001
             for g in group
         ):
-            continue
-        shifts = [(g.origin[0] - first.origin[0]) * dy - (g.origin[1] - first.origin[1]) * dx for g in group]
-        if any(abs(g.font_size / size - 1) > 0.02 for g in head.glyphs + tail.glyphs):
-            continue
-        if any(abs(v) > 0.05 * size for v in shifts[: len(head.glyphs)] + shifts[-len(tail.glyphs) :]):
-            continue
-        if any(
-            not (0.45 <= g.font_size / size <= 0.85 and -0.5 * size <= shift <= -0.05 * size)
-            for g, shift in zip(base.glyphs, shifts[len(head.glyphs) :])
-        ):
-            continue
-        gaps = [
-            (b.origin[0] - a.origin[0]) * dx + (b.origin[1] - a.origin[1]) * dy - (a.advance_width or 0)
-            for a, b in zip(group, group[1:])
-        ]
-        if any(gap < -0.25 * size or gap > 0.6 * size for gap in gaps):
-            continue
-        replacements[head.id] = replace(
-            head,
-            text="".join(g.unicode_text for g in group),
-            glyphs=group,
-            runs=[
-                RichTextRun(g.unicode_text, g.font_name, g.font_size, shift, g.fill)
-                for g, shift in zip(group, shifts)
-            ],
-            glyph_positions=[g.origin for g in group],
-            source_glyph_ids=[g.id for g in group],
+            return None
+        a, b = left.glyphs[-1], right.glyphs[0]
+        if abs(b.draw_order - a.draw_order) > 1:
+            return None
+        if a.advance_width is None:
+            return None
+        size = max(
+            (g.font_size for g in group if g.unicode_text not in opening | closing),
+            default=max(g.font_size for g in group),
         )
-        removed.update((base.id, tail.id))
-        repairs.append(dict(id=head.id, members=[head.id, base.id, tail.id], kind="contiguous_log_base_FC"))
+        if size <= 0:
+            return None
+        along = (b.origin[0] - a.origin[0]) * dx + (b.origin[1] - a.origin[1]) * dy
+        gap = along - a.advance_width
+        if along < 0 or not -0.35 * size <= gap <= 0.6 * size:
+            return None
+        for previous, following in zip(group, group[1:]):
+            if previous.advance_width is None:
+                return None
+            advance = (following.origin[0] - previous.origin[0]) * dx + (
+                following.origin[1] - previous.origin[1]
+            ) * dy
+            if advance < 0 or not -0.35 * size <= advance - previous.advance_width <= 0.6 * size:
+                return None
+        # A common body baseline is required even when the first run is a script.
+        body = [g for g in group if 0.9 <= g.font_size / size <= 1.1]
+        baseline = median(g.origin[0] * dy - g.origin[1] * dx for g in body)
+        for g in group:
+            shift = g.origin[0] * dy - g.origin[1] * dx - baseline
+            ratio = g.font_size / size
+            if not 0.45 <= ratio <= 1.6 or abs(shift) > 0.6 * size:
+                return None
+            if ratio >= 0.9 and abs(shift) > 0.12 * size:
+                return None
+        boundary_shift = abs((b.origin[0] - a.origin[0]) * dy - (b.origin[1] - a.origin[1]) * dx)
+        script = min(a.font_size, b.font_size) / size <= 0.85 and 0.05 * size <= boundary_shift <= 0.6 * size
+        l, r = left.text.rstrip(), right.text.lstrip()
+        if not l or not r:
+            return None
+        punctuation = l[-1] in opening | operators or r[0] in closing | operators
+        explicit_space = left.text[-1].isspace() or right.text[0].isspace()
+        numeric = lambda text: (
+            any(ch.isdigit() for ch in text) and all(ch.isdigit() or ch in "+−-⁺⁻₊₋.,·eE× " for ch in text)
+        )
+        if not script and numeric(l) and numeric(r):
+            return None
+        # Same-baseline standalone numbers are independent ticks unless a real
+        # operator or explicit word-space demonstrates expression membership.
+        if not script and not punctuation and not explicit_space and (numeric(l) or numeric(r)):
+            return None
+        shared_run = a.draw_order == b.draw_order and a.source_stream_id == b.source_stream_id
+        style_change = a.font_name != b.font_name
+        if script:
+            kind = "script_transition"
+        elif punctuation:
+            kind = "punctuation_continuity"
+        elif explicit_space and gap <= 0.15 * size:
+            kind = "source_word_space"
+        elif shared_run and gap <= 0.12 * size:
+            kind = "source_run_continuity"
+        elif style_change and gap <= 0.12 * size:
+            kind = "font_run_transition"
+        else:
+            return None
+        return dict(kind=kind, gap_pt=gap, baseline_delta_pt=boundary_shift)
+
+    for index, head in enumerate(ordered):
+        if head.id in removed:
+            continue
+        current = head
+        members, edges = [head.id], []
+        for next_index in range(index + 1, len(ordered)):
+            right = ordered[next_index]
+            if len(members) >= 32 or len(current.glyphs) + len(right.glyphs) > 1024:
+                break
+            edge = evidence(current, right)
+            if edge is None:
+                break
+            group = current.glyphs + right.glyphs
+            first = group[0]
+            dx, dy = first.direction
+            shifts = [
+                (g.origin[0] - first.origin[0]) * dy - (g.origin[1] - first.origin[1]) * dx for g in group
+            ]
+            current = replace(
+                current,
+                text="".join(g.unicode_text for g in group),
+                glyphs=group,
+                runs=[
+                    RichTextRun(g.unicode_text, g.font_name, g.font_size, shift, g.fill)
+                    for g, shift in zip(group, shifts)
+                ],
+                glyph_positions=[g.origin for g in group],
+                source_glyph_ids=[g.id for g in group],
+                source_frame_ids=list(dict.fromkeys(current.source_frame_ids + right.source_frame_ids)),
+            )
+            removed.add(right.id)
+            members.append(right.id)
+            edges.append(edge)
+        if edges:
+            replacements[head.id] = current
+            repairs.append(dict(id=head.id, members=members, kind="source_text_continuity", evidence=edges))
     return [replacements.get(obj.id, obj) for obj in objects if obj.id not in removed], repairs
+
+
+def restore_log_fc_tokens(objects, source_glyphs):
+    """Compatibility alias for the unified continuity repair."""
+    return restore_text_continuity(objects, source_glyphs)
+
+
+def restore_log_expression_tokens(objects, source_glyphs):
+    """Compatibility alias for the unified continuity repair."""
+    return restore_text_continuity(objects, source_glyphs)
+
+
+def restore_statistical_tokens(objects, source_glyphs):
+    """Compatibility alias for the unified continuity repair."""
+    return restore_text_continuity(objects, source_glyphs)
 
 
 def _source_span_is_local(group):

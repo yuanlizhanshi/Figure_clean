@@ -44,6 +44,7 @@ def main():
     native.add_argument("--report", type=Path)
     native.add_argument("--pages", help="Comma-separated one-based page numbers; default all")
     native.add_argument("--font-file", action="append", help="Exact original font file; repeatable")
+    native.add_argument("--spacing-mode", choices=("natural", "preserve"), default="natural")
     native.add_argument("--font", help="Global font family, preserving bold/italic")
     native.add_argument(
         "--font-discovery",
@@ -188,6 +189,7 @@ def main():
                 fallback_font=args.fallback_font,
                 repair_resources=args.repair_resources,
                 single_cleanup=args.single_cleanup,
+                spacing_mode=args.spacing_mode,
             )
             print(f"{args.input} -> {args.output}")
             return

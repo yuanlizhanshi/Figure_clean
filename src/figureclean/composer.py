@@ -306,8 +306,12 @@ class FigureComposer:
             + Path(__file__).read_bytes()
             + Path(__file__).with_name("layout.py").read_bytes()
             + Path(__file__).with_name("scaling.py").read_bytes()
+            + Path(__file__).with_name("text").joinpath("spacing.py").read_bytes()
             + Path(__file__).with_name("annotations.py").read_bytes()
             + Path(__file__).with_name("annotation_adapter.py").read_bytes()
+            + Path(__file__).with_name("title_wrap.py").read_bytes()
+            + Path(__file__).with_name("legend_layout.py").read_bytes()
+            + Path(__file__).with_name("tick_typography.py").read_bytes()
             + json.dumps([(f["postscript"], f["sha256"]) for f in catalog.audit]).encode()
         ).hexdigest()[:24]
         folder = base / variant
@@ -357,8 +361,11 @@ class FigureComposer:
                 single_data,
                 LayoutConfig(**panel["layout_config"]),
             )
+        if result.get("warnings"):
+            result["warnings"] = list(dict.fromkeys(result["warnings"]))
+        result["quality_status"] = "PASS_WITH_WARNINGS" if result.get("warnings") else "PASS"
         result["stage_audit"] = audit.report
-        scale_formatted_panel(target, result, panel["width_pt"] / reference_width)
+        reconcile_panel_width(target, result, panel["width_pt"], reference_width)
         atomic_bytes(report, json.dumps(result).encode())
         seal(folder / "manifest.json", [report, target])
         return target, result
@@ -476,7 +483,16 @@ class FigureComposer:
                 raise ValueError("Native export glyph displacement exceeds 0.05 pt")
             preview_dpi = min(300, max(1, int(72 * math.sqrt(30_000_000 / (w * h)))))
             doc[0].get_pixmap(dpi=preview_dpi).save(str(folder / "preview.png"))
+        warnings = [f"{p['name']}: {warning}" for p in reports for warning in p["result"].get("warnings", [])]
+        overlaps = panel_overlap_warnings(self.project["panels"])
+        warnings.extend(
+            f"Panel bounds overlap: {entry['first']} / {entry['second']}. Review placement after size changes; export retained all objects."
+            for entry in overlaps
+        )
         report = dict(
+            quality_status="PASS_WITH_WARNINGS" if warnings else "PASS",
+            warnings=warnings,
+            panel_overlaps=overlaps,
             native=checks,
             panels=reports,
             artboard=self.project["artboard"],
@@ -529,9 +545,7 @@ class FigureComposer:
             for part in shape.get("runs", [dict(text=shape.get("text", "A"))]):
                 part_style = part.get("style", default_style) or "normal"
                 part_weight = part.get("weight", default_weight) or "normal"
-                style = (2 if part_style == "italic" else 0) | (
-                    1 if part_weight == "bold" else 0
-                )
+                style = (2 if part_style == "italic" else 0) | (1 if part_weight == "bold" else 0)
                 faces = [
                     (ps, f)
                     for ps, f in catalog.fonts.items()
@@ -611,6 +625,45 @@ class FigureComposer:
             temporary.replace(png)
             seal(manifest, [png])
         return png, report
+
+
+def panel_overlap_warnings(panels):
+    """Report panel footprint overlap, without inferring data occlusion."""
+    from shapely.geometry import Polygon
+
+    footprints = []
+    for p in panels:
+        if not p.get("visible", True):
+            continue
+        angle = math.radians(p.get("rotation_deg", 0))
+        corners = [(0, 0), (p["width_pt"], 0), (p["width_pt"], p["height_pt"]), (0, p["height_pt"])]
+        shape = Polygon(
+            [
+                (
+                    p["x_pt"] + x * math.cos(angle) - y * math.sin(angle),
+                    p["y_pt"] + x * math.sin(angle) + y * math.cos(angle),
+                )
+                for x, y in corners
+            ]
+        )
+        footprints.append((p, shape))
+    result = []
+    for i, (a, first) in enumerate(footprints):
+        for b, second in footprints[i + 1 :]:
+            area = first.intersection(second).area
+            if area > 0.01:
+                result.append(
+                    dict(first=a.get("name", a["id"]), second=b.get("name", b["id"]), area_pt2=area)
+                )
+    return result
+
+
+def reconcile_panel_width(target, result, requested_width, reference_width):
+    """Retain automatic width expansion on initial preparation and reconciliation."""
+    factor = (
+        1.0 if abs(requested_width - reference_width) < 1e-7 else requested_width / result["final_size_pt"][0]
+    )
+    scale_formatted_panel(target, result, factor)
 
 
 def scale_formatted_panel(target, result, factor):

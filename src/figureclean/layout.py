@@ -43,6 +43,10 @@ class LayoutConfig:
     max_height_pt: float | None = None
     min_text_gap_pt: float | None = None
     automatic_text_gap: bool | None = None
+    wrap_long_titles: bool = True
+    auto_reduce_tick_fonts: bool = True
+    allow_overlap_warnings: bool = True
+    allow_size_expansion: bool = True
     min_panel_gap_mm: float = 2
     outer_margin_pt: float = 2
     min_data_size_pt: float = 24
@@ -250,6 +254,30 @@ def tick_candidates(drawings, b, *, right=False):
     return unique(xticks), unique(yticks)
 
 
+def bar_series_evidence(drawings, bounds, horizontal):
+    """Corroborate a one-axis frame with non-overlapping, baseline-aligned bars."""
+    axis = 0 if horizontal else 1
+    cross = 1 - axis
+    bars = []
+    frame = pymupdf.Rect(bounds) + (-0.1, -0.1, 0.1, 0.1)
+    for drawing in drawings:
+        if drawing.get("fill") in (None, (1, 1, 1)) or len(drawing.get("items", [])) != 1:
+            continue
+        item = drawing["items"][0]
+        if item[0] != "re" or not frame.contains(item[1]):
+            continue
+        b = list(item[1])
+        thickness = b[cross + 2] - b[cross]
+        if thickness <= 0 or thickness > (bounds[cross + 2] - bounds[cross]) / 3:
+            continue
+        # Horizontal bars start at the left axis; vertical bars end at the bottom.
+        edge = axis if horizontal else axis + 2
+        if abs(b[edge] - bounds[edge]) <= 0.15 and b[axis + 2] - b[axis] > 1:
+            bars.append(b)
+    bars.sort(key=lambda b: b[cross])
+    return len(bars) >= 3 and all(a[cross + 2] <= b[cross] + 0.01 for a, b in zip(bars, bars[1:]))
+
+
 def detect_panels(pdf_bytes, config):
     """Accept rectangular frames/clips only with tick or image corroboration."""
     with pymupdf.open(stream=pdf_bytes, filetype="pdf") as doc:
@@ -279,6 +307,10 @@ def detect_panels(pdf_bytes, config):
                     candidates.append((b, [evidence, "x_tick_sequence", "y_tick_sequence"], 0.95))
                 elif image:
                     candidates.append((b, [evidence, "aligned_image"], 0.8))
+                elif len(xt) >= 2 and bar_series_evidence(drawings, b, horizontal=True):
+                    candidates.append((b, [evidence, "x_tick_sequence", "horizontal_bar_series"], 0.9))
+                elif len(yt) >= 2 and bar_series_evidence(drawings, b, horizontal=False):
+                    candidates.append((b, [evidence, "y_tick_sequence", "vertical_bar_series"], 0.9))
                 elif len(xt) >= 2 or len(yt) >= 2:
                     partial_axes.append((b, evidence, len(xt) >= 2))
             # Facets commonly draw tick labels on only the outer shared axis.
@@ -787,11 +819,37 @@ def optimize_scene(svg, scene, result, pdf_bytes, config):
     if config.automatic_text_gap and config.mode != "fixed":
         gaps += [value for value in (1.0, 0.5, 0.25) if value < config.min_text_gap_pt]
     last_error = None
-    for gap in gaps:
+    tick_scales = {}
+    for attempt_index in range(len(gaps) + (40 if config.auto_reduce_tick_fonts else 0)):
+        gap = gaps[min(attempt_index, len(gaps) - 1)]
+        if attempt_index >= len(gaps):
+            context = last_error.issues[0].get("context", {}) if last_error and last_error.issues else {}
+            if context.get("role") not in ("XTickLabel", "YTickLabel", "RightYTickLabel"):
+                bindings = (
+                    last_error.issues[0].get("binding_axis_constraints", [])
+                    if last_error and last_error.issues
+                    else []
+                )
+                contexts = [
+                    b["context"]
+                    for b in bindings
+                    if b["context"].get("role") in ("XTickLabel", "YTickLabel", "RightYTickLabel")
+                ]
+                if not contexts:
+                    break
+                context = contexts[0]
+            key = (context["panel"], context["role"])
+            previous = tick_scales.get(key, 1.0)
+            proposed = previous * 0.9
+            members = set(context.get("objects", []))
+            bases = [t["final_body_size_pt"] for t in original_result["texts"] if t["id"] in members]
+            if bases and min(bases) * previous > 5 > min(bases) * proposed:
+                proposed = 5 / min(bases)
+            tick_scales[key] = proposed
         candidate = copy.deepcopy(original_result)
         attempt = replace(config, min_text_gap_pt=gap, automatic_text_gap=False)
         try:
-            report = _optimize_scene(svg, scene, candidate, pdf_bytes, attempt)
+            report = _optimize_scene(svg, scene, candidate, pdf_bytes, attempt, tick_scales=tick_scales)
         except LayoutInfeasible as exc:
             Path(svg).write_bytes(original_svg)
             if not any(issue.get("type") == "linear_model_conflict" for issue in exc.issues):
@@ -801,7 +859,7 @@ def optimize_scene(svg, scene, result, pdf_bytes, config):
         except Exception:
             Path(svg).write_bytes(original_svg)
             raise
-        if gap != gaps[0] and report.get("status") != "feasible":
+        if gap != gaps[0] and report.get("status") != "feasible" and not config.allow_overlap_warnings:
             Path(svg).write_bytes(original_svg)
             continue
         report["spacing_adjustment"] = dict(
@@ -809,8 +867,39 @@ def optimize_scene(svg, scene, result, pdf_bytes, config):
             preferred_gap_pt=gaps[0],
             applied_gap_pt=gap,
             compacted=gap != gaps[0],
-            font_sizes_reduced=False,
+            font_sizes_reduced=bool(tick_scales),
             width_relaxed=False,
+        )
+        result.clear()
+        result.update(candidate)
+        return report
+    if (
+        config.allow_overlap_warnings
+        and config.allow_size_expansion
+        and config.mode in ("fixed_width", "flexible_height")
+    ):
+        candidate = copy.deepcopy(original_result)
+        try:
+            report = _optimize_scene(
+                svg,
+                scene,
+                candidate,
+                pdf_bytes,
+                replace(config, min_text_gap_pt=gaps[-1]),
+                tick_scales=tick_scales,
+                expand_width=True,
+            )
+        except Exception:
+            Path(svg).write_bytes(original_svg)
+            raise
+        candidate.setdefault("warnings", []).append(
+            f"Panel width expanded from {original_result['final_size_pt'][0] * 25.4 / 72:.3f} to {candidate['final_size_pt'][0] * 25.4 / 72:.3f} mm after fixed-width attempts failed. Font sizes and content retained."
+        )
+        candidate["quality_status"] = "PASS_WITH_WARNINGS"
+        report["size_adjustment"] = dict(
+            original_size_pt=original_result["final_size_pt"],
+            final_size_pt=candidate["final_size_pt"],
+            reason="Authorized size expansion after fixed-width attempts",
         )
         result.clear()
         result.update(candidate)
@@ -818,7 +907,7 @@ def optimize_scene(svg, scene, result, pdf_bytes, config):
     raise last_error
 
 
-def _optimize_scene(svg, scene, result, pdf_bytes, config):
+def _optimize_scene(svg, scene, result, pdf_bytes, config, *, tick_scales=None, expand_width=False):
     """Solve and apply one grid layout, preserving every existing scene object."""
     start = time.monotonic()
     config = config if isinstance(config, LayoutConfig) else LayoutConfig(**config)
@@ -899,6 +988,10 @@ def _optimize_scene(svg, scene, result, pdf_bytes, config):
     scale = result["scale"]
     offset = result["offset_pt"]
     width, height = result["final_size_pt"]
+    if tick_scales:
+        from .tick_typography import shrink_axis_ticks
+
+        shrink_axis_ticks(graph, texts, nodes, scale, offset, tick_scales, result)
     gap = config.min_text_gap_pt
     pgap = config.min_panel_gap_mm * 72 / 25.4
     outer = config.outer_margin_pt
@@ -1068,11 +1161,17 @@ def _optimize_scene(svg, scene, result, pdf_bytes, config):
     required = []
     constraint_records = []
     context = {"scope": "global"}
+    from .legend_layout import space_legend_rows
+
+    legend_changes = space_legend_rows(graph, texts, graphics, nodes, scale, gap)
     region_bounds = {}
     for region in ("right", "top", "bottom"):
         boxes = [texts[g["id"]]["bbox_pt"] for g in graph if g.get("shared_region") == region]
         boxes += [
-            [g["bounds"][i] * scale + offset[i % 2] for i in range(4)]
+            [
+                g["bounds"][i] * scale + offset[i % 2] + (g.get("legend_row_shift_pt", 0) if i % 2 else 0)
+                for i in range(4)
+            ]
             for g in graphics
             if g.get("shared_region") == region
         ]
@@ -1080,6 +1179,35 @@ def _optimize_scene(svg, scene, result, pdf_bytes, config):
             region_bounds[region] = [
                 min(b[i] for b in boxes) if i < 2 else max(b[i] for b in boxes) for i in range(4)
             ]
+    # Stack the evidenced legend below the plot when horizontal decoration
+    # budgets cannot fit. Keep all source rows and symbols together.
+    if (
+        "right" in region_bounds
+        and "bottom" not in region_bounds
+        and config.mode in ("fixed_width", "flexible_height", "fit_content")
+    ):
+        legend = region_bounds["right"]
+        minimum_columns = []
+        for column in range(cols):
+            minimum_columns.append(
+                max(
+                    p["margin_constants"][0]
+                    + p["margin_constants"][2]
+                    + (p["original_data_bounds"][2] - p["original_data_bounds"][0])
+                    * scale
+                    * math.sqrt(config.min_area_retention)
+                    for p in panels
+                    if p["column"] == column
+                )
+            )
+        if sum(minimum_columns) + legend[2] - legend[0] + pgap * cols + 2 * outer > width:
+            region_bounds["bottom"] = region_bounds.pop("right")
+            for item in graph + graphics:
+                if item.get("shared_region") == "right":
+                    item["shared_region"] = "bottom"
+            result.setdefault("warnings", []).append(
+                "Legend moved below the plot to preserve font sizes and panel width; panel height increased."
+            )
     shared_bounds = region_bounds.get("right")
     shared_width = shared_bounds[2] - shared_bounds[0] + pgap if shared_bounds else 0
     top_bounds = region_bounds.get("top")
@@ -1087,13 +1215,46 @@ def _optimize_scene(svg, scene, result, pdf_bytes, config):
     bottom_bounds = region_bounds.get("bottom")
     bottom_height = bottom_bounds[3] - bottom_bounds[1] + pgap if bottom_bounds else 0
 
+    if config.wrap_long_titles and config.mode != "fixed":
+        from .title_wrap import wrap_title
+
+        budget = (width - 2 * outer - shared_width - pgap * (cols - 1)) / cols
+        wrapped = []
+        for p in panels:
+            for entry in graph:
+                if (
+                    entry["panel"] != p["id"]
+                    or entry["role"] not in ("TopDecoration", "XAxisTitle")
+                    or abs(entry["original_rotation"]) > 0.1
+                ):
+                    continue
+                available = budget - 2 * gap
+                change = wrap_title(nodes[entry["id"]], texts[entry["id"]], available, scale, gap)
+                if change:
+                    wrapped.append(change)
+        if wrapped:
+            etree.ElementTree(root).write(str(svg), encoding="utf-8", xml_declaration=True)
+            report = _optimize_scene(
+                svg,
+                scene,
+                result,
+                pdf_bytes,
+                replace(config, wrap_long_titles=False),
+                tick_scales=None,
+                expand_width=expand_width,
+            )
+            report["wrapped_titles"] = wrapped
+            report["legend_row_changes"] = legend_changes + report.get("legend_row_changes", [])
+            return report
+
     def add(c, *, size_target=False):
         required.append(str(c))
         constraint_records.append((c, dict(context), size_target))
 
     try:
         add(factor >= scale * math.sqrt(config.min_area_retention))
-        add(factor <= scale)
+        if not expand_width:
+            add(factor <= scale)
         add(sum(colwidth) + pgap * (cols - 1) + 2 * outer + shared_width == finalwidth)
         add(sum(rowheight) + pgap * (rows - 1) + 2 * outer + shared_height + bottom_height == finalheight)
         if top_bounds:
@@ -1106,7 +1267,7 @@ def _optimize_scene(svg, scene, result, pdf_bytes, config):
             add(finalwidth == width, size_target=True)
             add(finalheight == height, size_target=True)
         elif config.mode in ("flexible_height", "fixed_width"):
-            add(finalwidth == width, size_target=True)
+            add(finalwidth >= width if expand_width else finalwidth == width, size_target=True)
             add(finalheight >= height)
         elif config.mode == "fixed_height":
             add(finalheight == height, size_target=True)
@@ -1185,7 +1346,8 @@ def _optimize_scene(svg, scene, result, pdf_bytes, config):
                 t = texts[g["id"]]
                 w = t["bbox_pt"][2] - t["bbox_pt"][0]
                 if g["role"] == "TopDecoration":
-                    add(colwidth[c] >= left[c] + w + g.get("leading_width_pt", 0) + gap)
+                    inset = gap if t.get("title_wrap") else left[c]
+                    add(colwidth[c] >= inset + w + g.get("leading_width_pt", 0) + gap)
                 if g["role"] in ("YAxisTitle", "RightYAxisTitle"):
                     half_height = (t["bbox_pt"][3] - t["bbox_pt"][1]) / 2
                     add(top[r] >= half_height + gap - dh * factor / 2)
@@ -1195,9 +1357,21 @@ def _optimize_scene(svg, scene, result, pdf_bytes, config):
                     add(right[c] >= w / 2 + gap - dw * factor / 2)
                 if g["role"] == "Annotation" and g["id"] not in movable_annotations:
                     u = (g["original_origin"][0] - d[0]) / dw
-                    add(dw * (1 - u) * factor >= w + gap)
+                    if config.allow_overlap_warnings:
+                        # Unbound text belongs to its panel, not necessarily its data rectangle.
+                        # Keep its data-relative anchor and reserve real page space for the ink.
+                        rel = [t["bbox_pt"][i] - t["expected_origins_pt"][0][i % 2] for i in range(4)]
+                        oy = g["original_origin"][1] - d[1]
+                        add(colwidth[c] >= left[c] + dw * u * factor + rel[2] + gap)
+                        add(left[c] + dw * u * factor + rel[0] >= gap)
+                        add(top[r] + oy * factor + rel[1] >= gap)
+                        add(rowheight[r] >= top[r] + oy * factor + rel[3] + gap)
+                    else:
+                        add(dw * (1 - u) * factor >= w + gap)
         for constraint, context, _ in constraint_records:
             solver.addConstraint((constraint | "weak") if config.mode == "fixed" else constraint)
+        if expand_width:
+            solver.addConstraint((finalwidth == width) | "strong")
         solver.addConstraint((factor == scale) | "strong")
         solver.addConstraint((finalheight == (0 if config.mode == "fit_content" else height)) | "medium")
         solver.addConstraint((finalwidth == (0 if config.mode == "fit_content" else width)) | "medium")
@@ -1250,8 +1424,9 @@ def _optimize_scene(svg, scene, result, pdf_bytes, config):
         if config.mode in ("flexible_height", "fixed_width"):
             hint = (
                 f"Height growth is already enabled. This PDF contains {cols} internal columns; "
-                "the current model keeps tick labels on one row. Check horizontal axis spacing, "
-                "not the number of PDFs on the Composer artboard."
+                "check the reported text, legend and axis width constraints within these columns. "
+                "Minimum font size does not reduce larger fonts in Preserve mode; "
+                "proportional font scaling is a separate setting."
             )
         raise LayoutInfeasible(
             f"Current layout model could not satisfy {config.mode} constraints at {width * 25.4 / 72:.3f} mm, current fonts, min data {config.min_data_size_pt} pt and area retention {config.min_area_retention:.0%}. {hint} Constraint: {exc}",
@@ -1375,6 +1550,7 @@ def _optimize_scene(svg, scene, result, pdf_bytes, config):
             ds = scale
             shared_shift = region_shifts[g["shared_region"]]
             ox, oy = [offset[i] + shared_shift[i] for i in (0, 1)]
+            oy += g.get("legend_row_shift_pt", 0)
         else:
             p = next(p for p in panels if p["id"] == g["panel"])
             d = p["original_data_bounds"]
@@ -1500,9 +1676,15 @@ def _optimize_scene(svg, scene, result, pdf_bytes, config):
                 if "title_origin" in g:
                     nx, ny = g["title_origin"]
             elif role == "TopDecoration":
-                nx = b[0] - rel[0] + g.get("leading_width_pt", 0)
+                heading_left = p["panel_bounds"][0] + gap if t.get("title_wrap") else b[0]
+                nx = heading_left - rel[0] + g.get("leading_width_pt", 0)
                 ny = g["desired_bbox_top"] - rel[1]
-            elif role == "Annotation" and config.mode != "fixed" and config.annotations is None:
+            elif (
+                role == "Annotation"
+                and config.mode != "fixed"
+                and config.annotations is None
+                and not config.allow_overlap_warnings
+            ):
                 # Keep the normalized anchor unless enlarged ink crosses a data
                 # border. Permit a bounded inset, never unconstrained repulsion.
                 low_x, high_x = b[0] + gap - rel[0], b[2] - gap - rel[2]
@@ -1573,6 +1755,7 @@ def _optimize_scene(svg, scene, result, pdf_bytes, config):
         graphics=graphics,
         shared_decoration_bounds=region_final_bounds.get("right"),
         shared_parent_regions=region_final_bounds,
+        legend_row_changes=legend_changes,
         collisions_before=before,
         collisions_after=after,
         resolved_collisions=len(before_pairs - after_pairs),
@@ -1622,6 +1805,7 @@ def _optimize_scene(svg, scene, result, pdf_bytes, config):
                 config.mode != "fixed"
                 and unresolved
                 and config.annotations.get("mode", "smart") != "preserve"
+                and not config.allow_overlap_warnings
             ):
                 raise LayoutInfeasible(
                     "Annotation candidate search retains conflicts; no claim of continuous infeasibility",
@@ -1630,16 +1814,27 @@ def _optimize_scene(svg, scene, result, pdf_bytes, config):
             staged["optimization"]["annotation_layout"] = annotation
             staged["optimization"]["remaining_collisions"] = annotation["remaining_new_or_worsened"]
             staged["optimization"]["status"] = "unresolved" if unresolved else "feasible"
+            if unresolved and config.allow_overlap_warnings:
+                staged.setdefault("warnings", []).append(
+                    f"Layout warning: {annotation['remaining_new_or_worsened']} new/worsened annotation conflicts; "
+                    f"{len(annotation['overflow'])} annotation boundary conflicts. Fonts and content retained."
+                )
+                staged["quality_status"] = "PASS_WITH_WARNINGS"
             temporary.replace(svg)
             result.clear()
             result.update(staged)
             return result["optimization"]
         finally:
             temporary.unlink(missing_ok=True)
-    if config.mode != "fixed" and (after or overflow):
+    if config.mode != "fixed" and (overflow or (after and not config.allow_overlap_warnings)):
         raise LayoutInfeasible(
             f"Constraint solution failed final collision validation: {len(after)} text intersections, {len(overflow)} overflows. No AI exported."
         )
+    if after and config.allow_overlap_warnings:
+        result.setdefault("warnings", []).append(
+            f"Layout warning: {len(after)} text overlaps retained to preserve font sizes and content."
+        )
+        result["quality_status"] = "PASS_WITH_WARNINGS"
     etree.ElementTree(root).write(str(svg), encoding="utf-8", xml_declaration=True)
     return result["optimization"]
 
@@ -1713,5 +1908,10 @@ def validate_optimized_export(page, result):
         collisions or result["layout"]["artboard_overflow"] or not result["glyph_validation"]["passed"]
     )
     report["status"] = "unresolved" if failed else "feasible"
-    if failed and report["mode"] != "fixed":
+    hard_failure = result["layout"]["artboard_overflow"] or not result["glyph_validation"]["passed"]
+    if (
+        hard_failure or (collisions and not report.get("config", {}).get("allow_overlap_warnings", False))
+    ) and report["mode"] != "fixed":
         raise LayoutInfeasible("Exported layout failed collision, overflow or glyph-position validation")
+    if collisions and not hard_failure:
+        result["quality_status"] = "PASS_WITH_WARNINGS"

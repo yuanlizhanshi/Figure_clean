@@ -213,3 +213,39 @@ def test_log_base_fc_repair_preserves_glyph_membership_and_script(rotated):
     # A normal-sized numeric label is not a script association.
     whole.glyphs[3].font_size = 10
     assert restore_log_fc_tokens(parts, whole.glyphs)[1] == []
+
+
+@pytest.mark.parametrize("rotated", [False, True])
+def test_balanced_log_title_repair_retains_rich_text_and_rejects_distant_parts(rotated):
+    from dataclasses import replace
+    from test_proof_geometry import logical
+    from figureclean.backends.native_ai import restore_log_expression_tokens
+
+    text = "−log10(adjusted P value)"
+    sizes = [10] * len(text)
+    shifts = [0] * len(text)
+    sizes[4:6] = [7, 7]
+    shifts[4:6] = [-2, -2]
+    whole = logical(text, sizes, shifts)
+    for glyph in whole.glyphs:
+        glyph.advance_width = 6.013
+        if rotated:
+            x, y = glyph.origin
+            glyph.origin = (y, -x)
+            glyph.direction = (0, -1)
+    parts = [
+        replace(whole, id=str(a), text=text[a:b], glyphs=whole.glyphs[a:b])
+        for a, b in [(0, 7), (7, len(text) - 1), (len(text) - 1, len(text))]
+    ]
+    merged, repairs = restore_log_expression_tokens(parts, whole.glyphs)
+    assert len(merged) == 1 and len(repairs) == 1
+    assert merged[0].text == text
+    assert merged[0].glyphs == whole.glyphs
+    assert merged[0].runs[4].font_size == 7
+    assert merged[0].runs[4].baseline_shift == -2
+    assert merged[0].source_glyph_ids == [g.id for g in whole.glyphs]
+    glyph = whole.glyphs[-1]
+    glyph.origin = (glyph.origin[0] + 100, glyph.origin[1] + 100)
+    retained, _ = restore_log_expression_tokens(parts, whole.glyphs)
+    assert retained[-1] is parts[-1]
+    assert len(retained) == 2

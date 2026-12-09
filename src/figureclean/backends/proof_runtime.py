@@ -505,6 +505,8 @@ class NativeRuntime:
         digest.update(
             _installed_si_digest(str(self.si), revision, os.environ.get("FIGURECLEAN_BACKEND_VERSION", ""))
         )
+        import uharfbuzz
+        digest.update(uharfbuzz.__version__.encode())
         # Parser, metrics and audit changes are dependencies too; omitting them
         # can reuse a scene produced by a different algorithm implementation.
         package = Path(__file__).resolve().parents[1]

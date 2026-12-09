@@ -119,11 +119,14 @@ def export_ai(
     fallback_font=None,
     repair_resources="auto",
     single_cleanup=None,
+    spacing_mode="natural",
 ):
     """Export one page as .ai, or selected pages as a ZIP. Page numbers are one-based."""
     from .errors import ExportError
 
     keep_stages = keep_stages or os.environ.get("FIGURECLEAN_KEEP_STAGES", "").lower() in {"1", "true", "yes"}
+    if spacing_mode not in ("natural", "preserve"):
+        raise ValueError("spacing_mode must be natural or preserve")
     if font_discovery not in ("auto", "off"):
         raise ValueError("font_discovery must be 'auto' or 'off'")
     if repair_resources not in ("auto", "off"):
@@ -201,7 +204,20 @@ def export_ai(
                 try:
                     try:
                         geometry, scene = runtime.prepare(pdf_bytes, folder, options)
-                        runtime.write(geometry, ai)
+                        from ..scaling import normalize_scene, ScaleConfig, TypographyConfig, StrokeConfig
+                        from .proof_geometry import FontCatalog
+
+                        catalog = FontCatalog([item["path"] for item in scene["fonts"]])
+                        typography_result = normalize_scene(
+                            geometry,
+                            scene,
+                            folder / "typography.svg",
+                            ScaleConfig(),
+                            TypographyConfig(spacing_mode=spacing_mode),
+                            StrokeConfig(),
+                            catalog,
+                        )
+                        runtime.write(folder / "typography.svg", ai)
                     except ExportError:
                         raise
                     except Exception as exc:
@@ -218,6 +234,12 @@ def export_ai(
                         raise ExportError(code, "prepare", str(exc)[:2000]) from exc
                     try:
                         checks = native_check(ai, len(scene["texts"]))
+                        from ..scaling import validate_export
+
+                        with pymupdf.open(ai) as verified:
+                            validate_export(verified[0], typography_result, catalog)
+                        if not typography_result["glyph_validation"]["passed"]:
+                            raise ValueError("Natural-spacing native glyph validation failed")
                     except Exception as exc:
                         raise ExportError("ANIM_OUTPUT", "native validation", str(exc)[:2000]) from exc
                 finally:
@@ -245,6 +267,7 @@ def export_ai(
                         font_policy=scene.get("font_policy"),
                         text_policy=scene.get("text_policy", "native_text"),
                         scene=scene,
+                        typography=typography_result,
                     )
                 )
     result = dict(

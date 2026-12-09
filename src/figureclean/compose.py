@@ -36,6 +36,7 @@ CACHE_VERSION = "compose-scene-2"
 
 @dataclass
 class ComposeConfig:
+    spacing_mode: str = "natural"
     columns: int = 2
     gap_x_mm: float = 5
     gap_y_mm: float = 5
@@ -52,6 +53,8 @@ class ComposeConfig:
     font_files: list | None = None
 
     def __post_init__(self):
+        if self.spacing_mode not in {"natural", "preserve"}:
+            raise ValueError("spacing_mode must be natural or preserve")
         if type(self.columns) is not int or not 1 <= self.columns <= 100:
             raise ValueError("columns must be an integer between 1 and 100")
         for name in ("gap_x_mm", "gap_y_mm", "margin_mm", "label_size"):
@@ -504,6 +507,7 @@ def compose_ai(inputs, output, config=None, *, report=None, cache_dir=None):
                             source=hashes[panel["source"]],
                             page=panel["page"],
                             options=config.cleanup,
+                            spacing_mode=config.spacing_mode,
                         ),
                         sort_keys=True,
                     ).encode()
@@ -529,6 +533,21 @@ def compose_ai(inputs, output, config=None, *, report=None, cache_dir=None):
                             single[0].remove_rotation()
                         data = single.tobytes()
                     geometry, scene = runtime.prepare(data, folder, config.cleanup)
+                    if scene["texts"]:
+                        from .scaling import normalize_scene, ScaleConfig, TypographyConfig, StrokeConfig
+                        from .backends.proof_geometry import FontCatalog
+
+                        scene["typography"] = normalize_scene(
+                            geometry,
+                            scene,
+                            folder / "typography.svg",
+                            ScaleConfig(),
+                            TypographyConfig(spacing_mode=config.spacing_mode),
+                            StrokeConfig(),
+                            FontCatalog([item["path"] for item in scene["fonts"]]),
+                        )
+                        (folder / "typography.svg").replace(geometry)
+
                     atomic_bytes(
                         marker,
                         json.dumps(

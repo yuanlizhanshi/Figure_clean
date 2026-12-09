@@ -9,7 +9,7 @@ description = "Conservative, validated structural cleaning of scientific PDFs"
 readme = "README.md"
 requires-python = ">=3.11"
 license = "AGPL-3.0-or-later"
-dependencies = ["pikepdf>=9", "zstandard>=0.23", "PyMuPDF>=1.24.4,<1.29", "fonttools>=4.50", "lxml>=5", "tinycss2>=1.2", "numpy>=1.26", "scipy>=1.11", "Pillow>=10", "scikit-image>=0.23", "kiwisolver>=1.4", "shapely>=2,<3", "skia-pathops>=0.9,<1"]
+dependencies = ["pikepdf>=9", "zstandard>=0.23", "PyMuPDF>=1.24.4,<1.29", "fonttools>=4.50", "uharfbuzz>=0.40,<1", "lxml>=5", "tinycss2>=1.2", "numpy>=1.26", "scipy>=1.11", "Pillow>=10", "scikit-image>=0.23", "kiwisolver>=1.4", "shapely>=2,<3", "skia-pathops>=0.9,<1"]
 
 [project.optional-dependencies]
 web = ["fastapi>=0.115", "uvicorn>=0.30", "python-multipart>=0.0.18"]

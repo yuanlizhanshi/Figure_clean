@@ -21,7 +21,7 @@ from lxml import etree
 from PIL import Image, ImageChops
 import pymupdf
 
-from .native_ai import match_logical_svg, restore_log_fc_tokens
+from .native_ai import match_logical_svg, restore_text_continuity
 from ..text.font_index import ALIAS_CANDIDATES, GENERIC_FALLBACKS
 from ..text.glyph_parser import parse_glyphs
 from ..text.standard_fonts import normalize_basefont
@@ -578,7 +578,7 @@ def adapt(
     timings["parse_glyphs"] = round(time.perf_counter() - mark, 4)
     mark = time.perf_counter()
     objects, failures = match_logical_svg(logical_svg, glyphs)
-    objects, logical_repairs = restore_log_fc_tokens(objects, glyphs)
+    objects, logical_repairs = restore_text_continuity(objects, glyphs)
     timings["match_logical_svg"] = round(time.perf_counter() - mark, 4)
     membership = [g.id for obj in objects for g in obj.glyphs]
     used = set(membership)

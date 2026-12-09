@@ -191,10 +191,13 @@ def execute(request):
             final_size_pt=report["final_size_pt"],
             layout=report.get("layout", {}),
             warnings=report.get("warnings", []),
+            quality_status=report.get("quality_status", "UNVERIFIED"),
         )
     if request["operation"] == "export":
-        obj.export_ai(workspace / (name + ".ai"))
-        return dict()
+        report = obj.export_ai(workspace / (name + ".ai"))
+        return dict(
+            quality_status=report.get("quality_status", "UNVERIFIED"), warnings=report.get("warnings", [])
+        )
     raise ValueError("Unknown worker operation")
 
 
