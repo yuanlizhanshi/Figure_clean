@@ -7,6 +7,10 @@ inside eligible runs. Scientific operator, script and font boundaries retain the
 source spacing. Contextual shaping that cannot be represented safely is skipped
 and recorded. Missing character coverage is not silently substituted here.
 
+Runs with noncontiguous source glyph membership retain source spacing, because
+those gaps may reserve positions for separately recovered scripts or accents.
+Automatic missing-font substitution also preserves these positions.
+
 Spacing is calculated before layout, and text anchors are recomputed from the new
 width. Changes are recorded in each text's typography audit. Glyph verification
 uses the deliberately adjusted target scene, not an assertion that the original
@@ -28,6 +32,9 @@ Composer、`export_ai` 和 `compose_ai` 默认使用 `natural` 字距。HarfBuzz
 实际字体计算同字体、字号、基线及颜色的连续字符，将普通文字内部的 PDF 定位补偿
 替换为字体自身的字距。数学运算符、上下标和字体切换边界保留原间距。无法安全表达
 的复杂 shaping 会跳过并记录；本模块不会静默替换缺失字符。
+
+来源字形归属不连续的文字组保留原间距，以免挤占独立恢复的上下标或重音位置。
+自动补缺字体也保留这些位置。
 
 字距计算发生在布局之前，并按新宽度重新计算文字锚点。每个文字对象的 typography
 审计记录具体变化。字形校验对照主动调整后的目标场景，不宣称字符仍处于原位置。

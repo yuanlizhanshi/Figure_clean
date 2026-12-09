@@ -81,19 +81,27 @@ def restore_text_continuity(objects, source_glyphs):
                 return None
         boundary_shift = abs((b.origin[0] - a.origin[0]) * dy - (b.origin[1] - a.origin[1]) * dx)
         script = min(a.font_size, b.font_size) / size <= 0.85 and 0.05 * size <= boundary_shift <= 0.6 * size
-        l, r = left.text.rstrip(), right.text.lstrip()
-        if not l or not r:
+        left_text, right_text = left.text.rstrip(), right.text.lstrip()
+        if not left_text or not right_text:
             return None
-        punctuation = l[-1] in opening | operators or r[0] in closing | operators
+        punctuation = left_text[-1] in opening | operators or right_text[0] in closing | operators
         explicit_space = left.text[-1].isspace() or right.text[0].isspace()
-        numeric = lambda text: (
-            any(ch.isdigit() for ch in text) and all(ch.isdigit() or ch in "+−-⁺⁻₊₋.,·eE× " for ch in text)
-        )
-        if not script and numeric(l) and numeric(r):
+
+        def numeric(text):
+            return any(ch.isdigit() for ch in text) and all(
+                ch.isdigit() or ch in "+−-⁺⁻₊₋.,·eE× " for ch in text
+            )
+
+        if not script and numeric(left_text) and numeric(right_text):
             return None
         # Same-baseline standalone numbers are independent ticks unless a real
         # operator or explicit word-space demonstrates expression membership.
-        if not script and not punctuation and not explicit_space and (numeric(l) or numeric(r)):
+        if (
+            not script
+            and not punctuation
+            and not explicit_space
+            and (numeric(left_text) or numeric(right_text))
+        ):
             return None
         shared_run = a.draw_order == b.draw_order and a.source_stream_id == b.source_stream_id
         style_change = a.font_name != b.font_name
@@ -189,6 +197,45 @@ def _anchor_distance(anchor, group, alignment):
     return math.dist(anchor, expected)
 
 
+def _baseline_candidates(text, glyphs, used, anchor, alignment):
+    """Match a complete SI string on a source baseline across separate scripts.
+
+    SI may remove script runs and reflow the remaining body. A complete exact
+    character sequence plus source baseline is stronger evidence than enlarging
+    each character's nearest-neighbour radius to follow cumulative drift.
+    """
+    needle = "".join(c for c in text if not c.isspace())
+    if len(needle) < 2:
+        return []
+    candidates, seen = [], set()
+    for first in glyphs:
+        if first.id in used or first.unicode_text != needle[0]:
+            continue
+        dx, dy = first.direction
+        line = [
+            g
+            for g in glyphs
+            if g.id not in used
+            and abs(g.direction[0] - dx) + abs(g.direction[1] - dy) < 0.001
+            and abs((g.origin[0] - first.origin[0]) * dy - (g.origin[1] - first.origin[1]) * dx)
+            < 0.15 * min(g.font_size, first.font_size)
+        ]
+        compact = [g for g in line if not g.unicode_text.isspace()]
+        sequence = "".join(g.unicode_text for g in compact)
+        start = 0
+        while (start := sequence.find(needle, start)) >= 0:
+            group = compact[start : start + len(needle)]
+            # Keep actual source spaces between matched members of this baseline.
+            left, right = line.index(group[0]), line.index(group[-1])
+            group = line[left : right + 1]
+            key = tuple(g.id for g in group)
+            if key not in seen and _source_span_is_local(group):
+                seen.add(key)
+                candidates.append((_anchor_distance(anchor, group, alignment), group))
+            start += 1
+    return candidates
+
+
 def _position_group(characters, glyphs, used):
     """Map SI membership using its parser coordinates, without regrouping text."""
     group, claimed = [], set(used)
@@ -206,7 +253,7 @@ def _position_group(characters, glyphs, used):
         )
         # An inferred SI space is not a source glyph. Missing visible characters
         # or ambiguous coincident glyphs must remain a hard mapping failure.
-        if not candidates or candidates[0][0] > candidates[0][1].font_size * 0.5:
+        if not candidates or candidates[0][0] > max(2.0, candidates[0][1].font_size):
             if character["text"].isspace():
                 continue
             return None
@@ -267,6 +314,8 @@ def match_logical_svg(svg, glyphs):
                     distance = _anchor_distance(anchor, group, alignment)
                     candidates.append((distance, group))
                 start += 1
+        if not candidates and ident in positions:
+            candidates.extend(_baseline_candidates(text, glyphs, used, anchor, alignment))
         if not candidates and ident in positions:
             mapped = _position_group(positions[ident], glyphs, used)
             if mapped is not None:

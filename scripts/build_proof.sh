@@ -7,7 +7,7 @@ fi
 root="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.." && pwd)"
 source_dir="$(realpath "$1")"
 build_dir="$(realpath -m "$2")"
-for fix in "$root/patches/proof/native-text-glyph-cache.patch" "$root/patches/proof/pdf-knockout-groups.patch"; do
+for fix in "$root/patches/proof/native-text-glyph-cache.patch" "$root/patches/proof/pdf-knockout-groups.patch" "$root/patches/proof/standalone-combining-mark.patch"; do
 if git -C "$source_dir" apply --check "$fix"; then
     git -C "$source_dir" apply "$fix"
 elif git -C "$source_dir" apply --reverse --check "$fix"; then

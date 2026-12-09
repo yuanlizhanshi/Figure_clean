@@ -261,3 +261,54 @@ def test_atomic_pdf_paints_keep_knockout_group():
     assert group.get("{urn:x-proof:document:1}knockout") == "on"
     assert len(group) == 2
     assert report[0]["knockout"] is True
+
+
+def test_unattached_space_is_audited_but_visible_unmatched_glyph_fails(tmp_path, monkeypatch):
+    import pymupdf
+    from figureclean.backends import proof_geometry as adapter
+
+    svg = tmp_path / "empty.svg"
+    svg.write_text(f'<svg xmlns="{SVG}" width="100pt" height="100pt"/>')
+    with pymupdf.open() as doc:
+        doc.new_page(width=100, height=100)
+        data = doc.tobytes()
+    monkeypatch.setattr(adapter, "parse_glyphs", lambda _: logical(" ").glyphs)
+    scene = adapter.adapt(data, svg, tmp_path / "space.svg", [])
+    assert [g["text"] for g in scene["omitted_source_whitespace"]] == [" "]
+    monkeypatch.setattr(adapter, "parse_glyphs", lambda _: logical("A").glyphs)
+    with pytest.raises(ValueError, match="Incomplete SI membership"):
+        adapter.adapt(data, svg, tmp_path / "visible.svg", [])
+
+
+def test_automatic_font_fallback_preserves_positions_between_separate_scripts(tmp_path, monkeypatch, fonts):
+    import copy
+    import pymupdf
+    from figureclean.backends import proof_geometry as adapter
+
+    obj = logical("AB", [10, 10], [0, 0])
+    obj.glyphs[1].origin = (32, 40)
+    for glyph in obj.glyphs:
+        glyph.font_name = "UnavailableFont"
+    resolved = copy.deepcopy(obj)
+    for glyph, run in zip(resolved.glyphs, resolved.runs):
+        glyph.font_name = run.font_name = "ArialMT"
+    monkeypatch.setattr(adapter, "parse_glyphs", lambda _: obj.glyphs)
+    monkeypatch.setattr(adapter, "match_logical_svg", lambda *a: ([obj], []))
+    monkeypatch.setattr(adapter, "restore_text_continuity", lambda objects, _: (objects, []))
+    monkeypatch.setattr(adapter, "resolve_missing_fonts", lambda *a: (resolved, []))
+    original = adapter.text_node
+    seen = []
+
+    def capture(*args, **kwargs):
+        seen.append(kwargs["reflow"])
+        return original(*args, **kwargs)
+
+    monkeypatch.setattr(adapter, "text_node", capture)
+    source = tmp_path / "source.svg"
+    source.write_text(f'<svg xmlns="{SVG}"><text id="{obj.id}">AB</text></svg>')
+    with pymupdf.open() as doc:
+        doc.new_page()
+        data = doc.tobytes()
+    scene = adapter.adapt(data, source, tmp_path / "out.svg", [f["path"] for f in fonts.audit])
+    assert seen == [False]
+    assert scene["texts"][0]["geometry"][0]["tracking"] != 0

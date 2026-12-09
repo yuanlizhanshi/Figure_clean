@@ -483,3 +483,36 @@ def test_repaired_log_base_scales_as_script_not_independent_minimum(prepared, tm
     out = etree.parse(str(tmp_path / "normalized.svg"))
     spans = out.xpath('//*[local-name()="tspan"]')
     assert float(properties(spans[3])["baseline-shift"].removesuffix("px")) / PX == pytest.approx(-4)
+
+
+def test_graphic_overlap_cross_pairs_equal_exhaustive_reference():
+    from figureclean.scaling import graphic_overlap_warnings
+    import numpy as np
+
+    rng = np.random.default_rng(42)
+    positions = rng.uniform(0, 20, (100, 2))
+    boxes = np.column_stack((positions, positions + rng.uniform(0.5, 5, (100, 2)))).tolist()
+    old = [[0, 0, 2, 2], [8, 8, 12, 12]]
+    new = [[0, 0, 6, 6], [11, 11, 15, 15]]
+    scene = dict(
+        texts=[{"id": str(i)} for i in range(2)],
+        graphics=[
+            {"id": str(i), "pdf_source": {"bounds": b, "stroke": [0, 0, 0], "width": 0}}
+            for i, b in enumerate(boxes)
+        ],
+    )
+    before = {(i, j - 2) for i, j in overlap_pairs(old + boxes) if i < 2 <= j}
+    after = {(i, j - 2) for i, j in overlap_pairs(new + boxes) if i < 2 <= j}
+    result = graphic_overlap_warnings(scene, old, new, 1, (0, 0))
+    assert {(int(r["text"]), int(r["graphic"])) for r in result} == after - before
+
+
+def test_natural_spacing_preserves_gaps_reserved_for_separate_components(prepared, tmp_path):
+    source, scene, catalog = prepared
+    scene["texts"][0]["logical"]["glyphs"][-1]["id"] += 10
+    result = normalize_scene(
+        source, scene, tmp_path / "out.svg", ScaleConfig(), TypographyConfig(), StrokeConfig(), catalog
+    )
+    audit = result["texts"][0]["spacing"]
+    assert not audit["changes"]
+    assert audit["skipped"]

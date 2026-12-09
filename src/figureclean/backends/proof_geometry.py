@@ -10,7 +10,6 @@ import copy
 from dataclasses import asdict
 import hashlib
 import io
-import math
 import os
 from pathlib import Path
 import re
@@ -587,6 +586,8 @@ def adapt(
         for g in glyphs
         if g.id not in used
     ]
+    unmatched_whitespace = [g for g in unmatched if g["text"].isspace()]
+    unmatched = [g for g in unmatched if not g["text"].isspace()]
     if failures or unmatched or len(membership) != len(used):
         details = dict(
             failures=failures, unmatched=unmatched, duplicate_membership=len(membership) - len(used)
@@ -633,6 +634,7 @@ def adapt(
         graphics=[],
         conversions=[],
         logical_repairs=logical_repairs,
+        omitted_source_whitespace=unmatched_whitespace,
         font_substitutions=[],
         font_style_conflicts=style_conflicts,
         font_style_inferred=font_style_inferred,
@@ -652,20 +654,11 @@ def adapt(
             drawings.append(drawing)
     images = page.get_image_info(xrefs=True)
     timings["drawings_images"] = round(time.perf_counter() - mark, 4)
-    # Spatial index: any drawing within the 0.002 pt match tolerance must share
-    # a bucket with the path bounds. A coarse cell keeps full-page backgrounds
-    # from exploding the index while preserving exact candidate semantics.
-    cell = 128.0
-    buckets = {}
-    for drawing_index, drawing in enumerate(drawings):
-        x0, y0, x1, y1 = drawing["rect"]
-        if x1 < x0:
-            x0, x1 = x1, x0
-        if y1 < y0:
-            y0, y1 = y1, y0
-        for cx in range(math.floor(x0 / cell), math.floor(x1 / cell) + 1):
-            for cy in range(math.floor(y0 / cell), math.floor(y1 / cell) + 1):
-                buckets.setdefault((cx, cy), []).append(drawing_index)
+    # Index all four bounds, not occupied area. Dense scatter markers otherwise
+    # share a large bucket and force quadratic Python distance comparisons.
+    from scipy.spatial import cKDTree
+
+    bounds_index = cKDTree([tuple(d["rect"]) for d in drawings]) if drawings else None
     node_start = time.perf_counter()
     for z, node in enumerate(list(root)):
         ident = node.get("id")
@@ -678,7 +671,9 @@ def adapt(
             styled = configured_text(resolved, catalog, font, min_font_size, max_font_size)
             edited = any(
                 a.font_name != b.font_name or a.font_size != b.font_size
-                for a, b in zip(obj.glyphs, styled.glyphs)
+                # Automatic fallback must not collapse source gaps reserved for
+                # independently recovered scripts or formula components.
+                for a, b in zip(resolved.glyphs, styled.glyphs)
             )
             replacement, audit = text_node(styled, catalog, reflow=edited)
             root.replace(node, replacement)
@@ -705,20 +700,11 @@ def adapt(
                 if physical_bounds:
                     x0, y0, x1, y1 = physical_bounds
                     tolerance = 0.002
-                    cells = {
-                        (cx, cy)
-                        for cx in range(
-                            math.floor((min(x0, x1) - tolerance) / cell),
-                            math.floor((max(x0, x1) + tolerance) / cell) + 1,
-                        )
-                        for cy in range(
-                            math.floor((min(y0, y1) - tolerance) / cell),
-                            math.floor((max(y0, y1) + tolerance) / cell) + 1,
-                        )
-                    }
-                    candidates = set()
-                    for key in cells:
-                        candidates.update(buckets.get(key, ()))
+                    candidates = (
+                        bounds_index.query_ball_point(physical_bounds, tolerance, p=float("inf"))
+                        if bounds_index is not None
+                        else []
+                    )
                     distances = [
                         (max(abs(a - b) for a, b in zip(physical_bounds, drawings[i]["rect"])), i)
                         for i in candidates

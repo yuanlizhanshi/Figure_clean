@@ -36,8 +36,8 @@ class NativeRuntime:
         font_files=None,
         font=None,
         *,
-        font_discovery=False,
-        fallback_font="none",
+        font_discovery=True,
+        fallback_font="Arial",
         repair_resources="off",
     ):
         root = Path(os.environ.get("FIGURECLEAN_ROOT", Path.cwd()))
@@ -99,9 +99,7 @@ class NativeRuntime:
             )
         if self.proof:
             if not (Path(self.proof).is_file() or shutil.which(self.proof)):
-                raise ExportError(
-                    "ENV_MISSING", "preflight", f"PROOF writer not found: {self.proof}"
-                )
+                raise ExportError("ENV_MISSING", "preflight", f"PROOF writer not found: {self.proof}")
         elif not shutil.which("docker"):
             raise ExportError(
                 "ENV_MISSING",
@@ -233,6 +231,7 @@ class NativeRuntime:
                 "font_resolution",
             )
         }
+        font_policy = options.get("font_resolution") or font_policy
         geometry_options["font_resolution"] = font_policy
         geometry_timings = {}
         geometry_options["timings"] = geometry_timings
@@ -268,6 +267,7 @@ class NativeRuntime:
         scene["resource_repairs"] = self.resource_repairs
         scene["font_policy"] = font_policy
         scene["font_files"] = font_paths
+        self.fonts = list(dict.fromkeys([*self.fonts, *font_paths]))
         audit.check(
             "geometry_adapter",
             "source_glyph_membership",
@@ -275,7 +275,7 @@ class NativeRuntime:
             {
                 "logical_objects": len(scene["texts"]),
                 "characters": sum(len(text["logical"]["glyphs"]) for text in scene["texts"]),
-                "scope": "Complete source glyph membership only; graphics and native import are unverified",
+                "scope": "Visible source glyph membership; omitted whitespace is audited separately; graphics and native import are unverified",
             },
         )
         # Flattener may center text as an internal representation. It is not
@@ -338,8 +338,7 @@ class NativeRuntime:
         reuse_cleanup = (
             cleanup
             and bool(self.cleanup_options.get("single_cleanup"))
-            and getattr(self, "cleaned_sha", None)
-            == hashlib.sha256(geometry.read_bytes()).hexdigest()
+            and getattr(self, "cleaned_sha", None) == hashlib.sha256(geometry.read_bytes()).hexdigest()
         )
         if cleanup and not reuse_cleanup:
             from .native_cleanup import clean_svg
@@ -506,6 +505,7 @@ class NativeRuntime:
             _installed_si_digest(str(self.si), revision, os.environ.get("FIGURECLEAN_BACKEND_VERSION", ""))
         )
         import uharfbuzz
+
         digest.update(uharfbuzz.__version__.encode())
         # Parser, metrics and audit changes are dependencies too; omitting them
         # can reuse a scene produced by a different algorithm implementation.

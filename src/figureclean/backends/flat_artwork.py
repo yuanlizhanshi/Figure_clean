@@ -49,9 +49,68 @@ def boolean(a, b, operation=pathops.PathOp.INTERSECTION):
 
 
 def svg_path(path):
+    path = pathops.Path(path)
+    path.convertConicsToQuads(0.001)
     pen = SVGPathPen(None)
     path.draw(pen)
     return pen.getCommands()
+
+
+def resolve_atomic_knockout(node):
+    """Disjoint vector paints for the adapter's atomic PDF fill/stroke pair.
+
+    Stroke shape knocks out the fill, including when stroke opacity is zero.
+    Arbitrary knockout groups are deliberately not interpreted as atomic paths.
+    """
+    children = list(node)
+    if len(children) != 2 or float(properties(node).get("opacity", 1)) != 1:
+        return False
+    fill, stroke = children
+    fp, sp = properties(fill), properties(stroke)
+    if (
+        any(c.tag != f"{{{SVG}}}path" for c in children)
+        or any(c.get("data-figureclean-pdf-knockout") != "true" for c in children)
+        or fill.get("d") != stroke.get("d")
+        or fill.get("transform") != stroke.get("transform")
+        or fp.get("stroke", "none") != "none"
+        or sp.get("fill", "black") != "none"
+        or sp.get("stroke", "none") == "none"
+        or any(
+            p.get(k, "none") != "none"
+            for p in (fp, sp)
+            for k in ("filter", "mask", "marker", "marker-start", "marker-end", "marker-mid")
+        )
+        or fp.get("clip-path", "none") != sp.get("clip-path", "none")
+    ):
+        return False
+    outline = geometry(stroke)
+    dash = sp.get("stroke-dasharray", "none")
+    outline.stroke(
+        float(sp.get("stroke-width", "1").removesuffix("px")),
+        {
+            "butt": pathops.LineCap.BUTT_CAP,
+            "round": pathops.LineCap.ROUND_CAP,
+            "square": pathops.LineCap.SQUARE_CAP,
+        }[sp.get("stroke-linecap", "butt")],
+        {
+            "miter": pathops.LineJoin.MITER_JOIN,
+            "round": pathops.LineJoin.ROUND_JOIN,
+            "bevel": pathops.LineJoin.BEVEL_JOIN,
+        }[sp.get("stroke-linejoin", "miter")],
+        float(sp.get("stroke-miterlimit", 4)),
+        None if dash == "none" else [float(v) for v in re.split(r"[ ,]+", dash.strip())],
+        float(sp.get("stroke-dashoffset", 0)),
+    )
+    remainder = boolean(geometry(fill), outline, pathops.PathOp.DIFFERENCE)
+    fill.set("d", svg_path(remainder))
+    stroke.set("d", svg_path(outline))
+    set_properties(fill, fill_rule="nonzero")
+    set_properties(stroke, fill=sp["stroke"], stroke="none", fill_rule="nonzero")
+    stroke.attrib.pop("data-figureclean-fill-rgb", None)
+    if stroke.get("data-figureclean-stroke-rgb"):
+        stroke.set("data-figureclean-fill-rgb", stroke.get("data-figureclean-stroke-rgb"))
+    node.attrib.pop("{urn:x-proof:document:1}knockout", None)
+    return True
 
 
 def flatten_artwork(source, target, inkscape, env):
@@ -164,7 +223,9 @@ def flatten_artwork(source, target, inkscape, env):
             active.append(shape.transform(*matrix(clip.get("transform"))).transform(*world(node)))
         if tag in {"g", "svg"}:
             if own.get("{urn:x-proof:document:1}knockout", "off") != "off":
-                raise ValueError(f"Cannot flatten knockout group safely: {node.get('id')}")
+                if not resolve_atomic_knockout(node):
+                    raise ValueError(f"Cannot flatten knockout group safely: {node.get('id')}")
+                changes.append(dict(kind="atomic_knockout_disjoint_vector_paints", id=node.get("id")))
             if (
                 float(own.get("opacity", 1)) != 1
                 or own.get("mix-blend-mode", "normal") != "normal"

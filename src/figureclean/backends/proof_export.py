@@ -180,6 +180,8 @@ def export_ai(
     )
     artifacts, reports = {}, []
     with pymupdf.open(source) as doc:
+        if not len(doc):
+            raise ExportError("INVALID_INPUT", "input", "PDF has no pages")
         selected = list(pages) if pages is not None else list(range(1, len(doc) + 1))
         if (
             not selected

@@ -42,3 +42,21 @@ def test_ordinary_pdf_is_not_native_ai(tmp_path):
         doc.save(path)
     with pytest.raises((AttributeError, ValueError)):
         native_check(path, 1)
+
+
+def test_zero_page_pdf_has_explicit_invalid_input_error(tmp_path, monkeypatch):
+    from types import SimpleNamespace
+    import pikepdf
+    from figureclean.backends.errors import ExportError
+
+    source = tmp_path / "empty.pdf"
+    with pikepdf.new() as pdf:
+        pdf.save(source)
+    monkeypatch.setattr(
+        "figureclean.backends.proof_runtime.NativeRuntime",
+        lambda *a, **kw: SimpleNamespace(preflight=lambda: None),
+    )
+    with pytest.raises(ExportError, match="PDF has no pages") as error:
+        export_ai(source, tmp_path / "empty.ai")
+    assert error.value.code == "INVALID_INPUT"
+    assert not (tmp_path / "empty.ai").exists()

@@ -38,7 +38,7 @@ figureclean scale-ai figure.pdf --config preset.json --page 1 --output figure.ai
 | Filtering | `filters` can select `font`, `size`, `weight`, `color`, `text`, or `role` |
 | Stroke | `proportional`, `preserve`, `target`, `mapping`; dash lengths, gaps and offsets use the same compensation |
 
-Italic and mixed styles remain within the same native TextFrame. Scripts keep their original ratio, including original 70% scripts; no 65% replacement is introduced. A missing exact font face or unsupported Unicode character is an error. The writer dynamically generates new glyph caches. Installed families are listed through fontconfig; font files must also be accessible to the configured PROOF environment. Unsupported collection fonts are not silently substituted.
+Italic and mixed styles remain within the same native TextFrame. Scripts keep their original ratio, including original 70% scripts; no 65% replacement is introduced. Installed faces are discovered automatically. Missing faces use the locally authorized Arial fallback with an audit record; unsupported character coverage remains an error. Explicit strict policies reject missing faces. The writer dynamically generates new glyph caches. Installed families are listed through fontconfig; font files must also be accessible to the configured PROOF environment. Unsupported collection fonts are not silently substituted.
 
 Independent typography uses a transformed reference point and a local compensation transform. Existing SI alignment is preferred; straight-axis geometry provides conservative tick/axis anchor inference. Unknown alignment retains the original baseline origin with low confidence. Manual overrides use IDs in the report. Role presets are editable defaults, not journal specifications.
 
@@ -76,7 +76,7 @@ Python 包、`scale-ai` CLI 和网页的 **尺寸与字体** 入口已支持整�
 - **字号**：等比例、保留原字号、指定字号、独立比例、原字号映射、角色预设。映射作用于文字对象主字号，上下标和混合字号随主字号保留比例，基线偏移同步调整。
 - **最终字号范围**：`min_font_size_pt` / `max_font_size_pt` 在整图缩放后限制主字号；范围内不变，上下标保持原比例（主字号 5 pt 时原 70% 上标为 3.5 pt）。
 - **路径清理**：`cleanup` 可控制重复路径、可安全移除的白背景及文字裁剪清理，不简化科研曲线。
-- **字体**：保留或替换字体族，默认保留粗体和斜体；可强制普通/粗体及指定颜色。字体缺失、字符覆盖不足时报错，不静默替换。PROOF 动态生成字形缓存。系统字体通过 fontconfig 列出；Writer 环境也必须能访问对应字体文件，暂不支持的字体集合不会被静默替换。
+- **字体**：保留或替换字体族，默认保留粗体和斜体；可强制普通/粗体及指定颜色。自动发现字体，缺失字体按本地授权使用 Arial 并记录替换；字符覆盖不足仍报错。PROOF 动态生成字形缓存。系统字体通过 fontconfig 列出；Writer 环境也必须能访问对应字体文件，暂不支持的字体集合不会被静默替换。
 - **锚点**：优先保留 SI 的对齐属性；对明确的直线坐标轴保守推断刻度/标题锚点。无法确定时保留原基线起点，并记录低置信度。可按报告中的文字 ID 手动选择左/中/右基线、中心、顶部或底部，旋转保持不变。
 - **角色与筛选**：可指定文字 ID 对应的角色、角色字号，或按字体、字号、字重、颜色、内容、角色筛选。未知角色保持等比例，不强行猜测。
 - **描边**：等比例、保持原线宽、指定线宽、线宽映射；虚线长度、间距和偏移同步补偿。
@@ -96,3 +96,7 @@ Scientific Inkscape 固定提交 `9abe53733c4de94bbabaea96b7fc1366ed147c8a`，�
 已阅读 `scale_plots.py::ScalePlots.scale_plot` 的全局变换、参考点补偿、坐标轴检测、scale-free 对象、刻度修正和比例锁定，以及 `dhelpers.py::global_transform` 的复合坐标系与描边/虚线补偿。新模块适配其等比例参考点补偿方法；未直接调用完整 Scale Plots 扩展，因为其自动边距修正会移动对象，不符合本功能保持全局布局的要求。
 
 FigureClean 保持 AGPL-3.0-or-later，并明确标注算法来源；没有将适配描述为独立原创。PROOF 及其已有字形缓存补丁未改动。
+
+Font discovery is enabled by default across export, scaling and composition. Missing faces use the audited Arial fallback; explicit strict policies remain strict. See [corpus reliability](nb4-project-fixes.md).
+
+导出、缩放和拼图默认启用字体发现；缺失字体使用有审计记录的 Arial 替换，显式严格策略保持严格。详见[语料可靠性](nb4-project-fixes.md)。

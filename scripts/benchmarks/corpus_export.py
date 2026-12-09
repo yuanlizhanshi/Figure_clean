@@ -49,9 +49,9 @@ FIELDS = [
 
 FAILURE_PATTERNS = [
     ("SI_MEMBERSHIP", r"Incomplete SI membership"),
-    ("INVALID_INPUT", r"Invalid PDF resources|InvalidPDF|FileDataError|cannot open document|is encrypted"),
+    ("INVALID_INPUT", r"PDF has no pages|Select distinct, valid one-based page numbers|Invalid PDF resources|InvalidPDF|FileDataError|cannot open document|is encrypted"),
     ("FONT_UNRESOLVED", r"Missing exact original font|Missing original font|No .* face covers|ExportFontError|Missing .* in "),
-    ("ANIM_OUTPUT", r"Native frame count mismatch|Missing native Illustrator records|PROOF can't write|opacity masks"),
+    ("ANIM_OUTPUT", r"\bANIM_OUTPUT\b|Native frame count mismatch|Missing native Illustrator records|PROOF can't write|opacity masks"),
     ("VALIDATION", r"output validation"),
     ("TIMEOUT", r"\bTIMEOUT\b|Timed out|TimeoutExpired|timed out"),
     ("ENV_MISSING", r"Configure FIGURECLEAN_SI_PATH|executable not found|docker: not found|preflight|Inkscape not found"),

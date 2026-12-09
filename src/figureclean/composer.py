@@ -294,6 +294,10 @@ class FigureComposer:
             )
             atomic_bytes(cache, json.dumps(scene).encode())
             seal(base / "manifest.json", base_files)
+        catalog = FontCatalog(
+            list(dict.fromkeys([*runtime.fonts, *scene.get("font_files", [])])),
+            audit_cache=self.workspace / "cache",
+        )
         settings = {
             k: panel[k] for k in ("width_pt", "mode", "typography_config", "stroke_config", "layout_config")
         }

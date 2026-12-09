@@ -1,0 +1,49 @@
+--- a/src/libnrtype/Layout-TNG-Compute.cpp
++++ b/src/libnrtype/Layout-TNG-Compute.cpp
+@@ -14,6 +14,7 @@
+ 
+ #include <algorithm>
+ #include <iomanip>
++#include <hb.h>
+ #include <limits>
+ #include <numeric>
+ 
+@@ -1508,6 +1509,38 @@
+                                      &para->pango_items[pango_item_index].item->analysis,
+                                      new_span.glyph_string);
+ 
++                    // PDF exporters may position a combining accent as a standalone
++                    // text object. Pango inserts a dotted-circle helper for editing;
++                    // it is not part of that PDF's character or glyph semantics.
++                    // Shape this single-mark case without manufacturing a base glyph.
++                    auto const mark_text = para->text.data() + para_text_index;
++                    auto const mark_type = g_unichar_type(g_utf8_get_char(mark_text));
++                    if (g_utf8_strlen(para->text.data(), -1) == 1 &&
++                        g_utf8_strlen(mark_text, new_span.text_bytes) == 1 &&
++                        (mark_type == G_UNICODE_NON_SPACING_MARK ||
++                         mark_type == G_UNICODE_ENCLOSING_MARK)) {
++                        auto buffer = hb_buffer_create();
++                        hb_buffer_set_flags(buffer, HB_BUFFER_FLAG_DO_NOT_INSERT_DOTTED_CIRCLE);
++                        hb_buffer_add_utf8(buffer, mark_text, new_span.text_bytes, 0, new_span.text_bytes);
++                        hb_buffer_guess_segment_properties(buffer);
++                        auto font = pango_font_get_hb_font(para->pango_items[pango_item_index].item->analysis.font);
++                        hb_shape(font, buffer, nullptr, 0);
++                        unsigned count = 0;
++                        auto info = hb_buffer_get_glyph_infos(buffer, &count);
++                        auto pos = hb_buffer_get_glyph_positions(buffer, nullptr);
++                        if (count == 1 && info[0].codepoint) {
++                            pango_glyph_string_set_size(new_span.glyph_string, 1);
++                            auto &g = new_span.glyph_string->glyphs[0];
++                            g.glyph = info[0].codepoint;
++                            g.geometry.width = pos[0].x_advance;
++                            g.geometry.x_offset = pos[0].x_offset;
++                            g.geometry.y_offset = -pos[0].y_offset;
++                            g.attr.is_cluster_start = 1;
++                            new_span.glyph_string->log_clusters[0] = 0;
++                        }
++                        hb_buffer_destroy(buffer);
++                    }
++
+                     if (para->pango_items[pango_item_index].item->analysis.level & 1) {
+                         // Right to left text (Arabic, Hebrew, etc.)
+ 

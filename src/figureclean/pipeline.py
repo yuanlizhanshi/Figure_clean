@@ -1,7 +1,7 @@
 import io
 import logging
 
-import fitz
+import pymupdf as fitz
 import pikepdf
 
 from .cleaners import background, clipping, duplicate, grouping, invisible, stroke, text, text_clipping

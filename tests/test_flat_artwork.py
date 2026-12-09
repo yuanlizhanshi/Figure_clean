@@ -94,3 +94,58 @@ def test_native_output_contains_no_group_or_mask_records():
         report = native_check(output, 1)
         assert report["native_structure"] == dict(group_count=0, clipping_mask_count=0, opacity_mask_count=0)
         assert report["cleanup"]["remaining_clip_count"] == 0
+
+
+def test_atomic_knockout_becomes_disjoint_vector_paints(tmp_path, monkeypatch):
+    tree, report = flatten(
+        tmp_path,
+        monkeypatch,
+        '<g xmlns:proof="urn:x-proof:document:1" proof:knockout="on" id="p-paint">'
+        '<path data-figureclean-pdf-knockout="true" id="p-fill" d="M0 0H10V10H0Z" '
+        'fill="red" stroke="none" opacity=".6"/>'
+        '<path data-figureclean-pdf-knockout="true" id="p-stroke" d="M0 0H10V10H0Z" '
+        'fill="none" stroke="blue" stroke-width="2" opacity=".8"/></g>',
+    )
+    paths = tree.xpath('//*[local-name()="path"]')
+    assert len(paths) == 2
+    fill, stroke = [flat.geometry(p) for p in paths]
+    assert abs(fill.area) == pytest.approx(64)
+    assert abs(stroke.area) == pytest.approx(80)
+    assert abs(flat.boolean(fill, stroke).area) < 1e-6
+    assert [properties(p)["opacity"] for p in paths] == [".6", ".8"]
+    assert not tree.xpath('//*[local-name()="g"]')
+    assert any(c["kind"] == "atomic_knockout_disjoint_vector_paints" for c in report["changes"])
+
+
+def test_arbitrary_knockout_is_not_silently_flattened(tmp_path, monkeypatch):
+    with pytest.raises(ValueError, match="knockout"):
+        flatten(
+            tmp_path,
+            monkeypatch,
+            '<g xmlns:proof="urn:x-proof:document:1" proof:knockout="on">'
+            '<rect width="10" height="10" fill="red"/></g>',
+        )
+
+
+def test_native_standalone_combining_accent_has_no_dotted_circle():
+    import tempfile
+    from pathlib import Path
+    import pymupdf
+    from figureclean.backends.proof_runtime import NativeRuntime
+    from figureclean.backends.proof_export import native_check
+
+    if not Path.home().joinpath(".local/opt/figureclean/proof-build/build/bin/inkscape").exists():
+        pytest.skip("Pinned PROOF integration build is unavailable")
+    runtime = NativeRuntime()
+    with tempfile.TemporaryDirectory(dir=runtime.work, prefix="combining-native-") as folder:
+        folder = Path(folder)
+        source, output = folder / "source.svg", folder / "output.ai"
+        source.write_text(
+            f'<svg xmlns="{SVG}" width="100" height="100">'
+            '<text x="30" y="40" font-family="DejaVu Sans" font-size="12">&#772;</text></svg>'
+        )
+        runtime.write(source, output)
+        assert native_check(output, 1)["private_records_valid"]
+        with pymupdf.open(output) as doc:
+            assert doc[0].get_text().strip() == "\u0304"
+            assert len(doc[0].get_texttrace()[0]["chars"]) == 1

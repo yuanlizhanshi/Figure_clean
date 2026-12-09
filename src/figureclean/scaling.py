@@ -389,10 +389,18 @@ def graphic_overlap_warnings(scene, old_boxes, new_boxes, scale, offset):
         )
         ids.append(graphic["id"])
         kinds.append("axis_or_line" if line else "small_graphic_or_legend_symbol")
-    n = len(old_boxes)
 
     def crossing(text_boxes):
-        return {(i, j - n) for i, j in overlap_pairs(text_boxes + boxes) if i < n <= j}
+        # Only text/graphic pairs contribute. Computing graphic/graphic pairs
+        # first is quadratic in marker count and discards all that work.
+        if not boxes:
+            return set()
+        graphics = np.asarray(boxes)
+        pairs = set()
+        for i, box in enumerate(text_boxes):
+            overlap = np.minimum(box[2:], graphics[:, 2:]) - np.maximum(box[:2], graphics[:, :2])
+            pairs.update((i, int(j)) for j in np.flatnonzero(np.all(overlap > 0.01, axis=1)))
+        return pairs
 
     before, after = crossing(old_boxes), crossing(new_boxes)
     return [
@@ -504,7 +512,16 @@ def normalize_scene(source, scene, output, scale_config, typography, stroke, cat
                 values["fill"] = typography.text_color
             set_properties(span, **values)
         spacing_audit = dict(mode=typography.spacing_mode, changes=[], skipped=[])
-        if selected and typography.spacing_mode == "natural":
+        source_ids = [g["id"] for g in record["logical"]["glyphs"]]
+        separate_components = any(
+            isinstance(a, int) and isinstance(b, int) and b != a + 1
+            for a, b in zip(source_ids, source_ids[1:])
+        )
+        if selected and typography.spacing_mode == "natural" and separate_components:
+            spacing_audit["skipped"].append(
+                dict(reason="Source gaps may reserve positions for independently recovered components")
+            )
+        elif selected and typography.spacing_mode == "natural":
             from .text.spacing import normalize_spacing
 
             spacing_audit = normalize_spacing(node, new_faces, catalog)

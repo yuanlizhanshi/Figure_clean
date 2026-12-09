@@ -249,3 +249,26 @@ def test_balanced_log_title_repair_retains_rich_text_and_rejects_distant_parts(r
     retained, _ = restore_log_expression_tokens(parts, whole.glyphs)
     assert retained[-1] is parts[-1]
     assert len(retained) == 2
+
+
+def test_script_membership_uses_source_geometry_after_si_baseline_normalization():
+    from figureclean.backends.native_ai import _position_group
+
+    glyph = logical("E", [2.18], [0]).glyphs[0]
+    original = glyph.origin
+    character = {"text": "E", "points_pt": [[original[0], original[1] + 1.876]]}
+    assert _position_group([character], [glyph], set()) == [glyph]
+    assert glyph.origin == original
+    assert _position_group([character], [glyph], {glyph.id}) is None
+
+
+def test_complete_baseline_sequence_recovers_reflow_without_claiming_scripts():
+    from figureclean.backends.native_ai import _baseline_candidates
+
+    obj = logical(
+        "Pi(d)+Qi(d)", [10, 7, 10, 10, 10, 10, 10, 7, 10, 10, 10], [0, -2, 0, 0, 0, 0, 0, -2, 0, 0, 0]
+    )
+    candidates = _baseline_candidates("P (d) + Q (d)", obj.glyphs, set(), obj.anchor, "start")
+    assert len(candidates) == 1
+    assert "".join(g.unicode_text for g in candidates[0][1]) == "P(d)+Q(d)"
+    assert not _baseline_candidates("P(d)+Q(x)", obj.glyphs, set(), obj.anchor, "start")
