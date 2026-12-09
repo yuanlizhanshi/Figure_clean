@@ -71,3 +71,24 @@ that Illustrator reopening has been verified.
 本地复现及结果位于 `.figureclean-work/nb4-project-test/`，用户原始文件只读。
 按后续范围调整，`temp/` 和未栅格化的超大矢量图不作为本轮必须通过项，排除项不能
 计作通过。原生记录静态校验和兼容 PDF 预览检查不等于 Illustrator 重开验收。
+
+## Reflowed SI spans and false script membership
+
+When SI combines nearby labels and normalizes one span as a script, its reflowed
+character positions can make repeated letters ambiguous. The fallback now matches
+complete, exact source runs within a bounded geometric neighborhood, requiring a
+unique match and exclusive glyph ownership. It retains the original PDF glyphs,
+fonts, colors and positions. Comparable-size runs with a large baseline separation
+and different colors (or nearly equal sizes) are recovered as separate objects;
+ordinary reduced-size scripts remain together. Split provenance is recorded as
+`source_verified_si_span_split`. This is conservative recovery, not a general
+claim that all mixed-style text should be separated.
+
+## SI 重排片段与错误上下标关联
+
+SI 可能把相邻标注合并，并将其中一段归一化为上下标；重排后的字符位置会使
+重复字母匹配出现歧义。新增回退逻辑在有限空间范围内匹配完整、精确的原始
+文字片段，要求唯一匹配且不重复占用字符，保留 PDF 原始字形、字体、颜色和位置。
+字号相近、基线差距较大且颜色不同（或字号几乎相同）的片段恢复为独立对象；
+正常缩小的上下标仍保持整体。拆分记录为 `source_verified_si_span_split`。
+这是一种保守恢复规则，并不意味着所有混合样式文字都应该拆分。

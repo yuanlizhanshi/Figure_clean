@@ -265,6 +265,53 @@ def _position_group(characters, glyphs, used):
     return group or None
 
 
+def _span_groups(element, characters, glyphs, used):
+    """Recover exact source runs using SI span boundaries and bounded geometry.
+
+    Whole-run matching avoids greedy repeated-character swaps after SI reflow.
+    Comparable-size runs on distinct baselines are not inferred to be scripts.
+    """
+    chunks = [text for text in element.itertext() if text]
+    if len(chunks) < 2 or "".join(c["text"] for c in characters) != "".join(chunks):
+        return None
+    claimed, mapped, offset = set(used), [], 0
+    for chunk in chunks:
+        points = characters[offset : offset + len(chunk)]
+        offset += len(chunk)
+        choices = []
+        for start in range(len(glyphs) - len(chunk) + 1):
+            group = glyphs[start : start + len(chunk)]
+            if "".join(g.unicode_text for g in group) != chunk:
+                continue
+            if any(g.id in claimed for g in group) or not _source_span_is_local(group):
+                continue
+            distances = [math.dist(c["points_pt"][0], g.origin) for c, g in zip(points, group)]
+            if any(d > max(2, 1.25 * g.font_size) for d, g in zip(distances, group)):
+                continue
+            choices.append((sum(distances) / len(distances), group))
+        choices.sort(key=lambda item: item[0])
+        if not choices or (len(choices) > 1 and choices[1][0] - choices[0][0] < 1):
+            return None
+        group = choices[0][1]
+        claimed.update(g.id for g in group)
+        mapped.append(group)
+    result = [mapped[0]]
+    for group in mapped[1:]:
+        a, b = result[-1][-1], group[0]
+        dx, dy = a.direction
+        shift = abs((b.origin[0] - a.origin[0]) * dy - (b.origin[1] - a.origin[1]) * dx)
+        size = max(a.font_size, b.font_size)
+        if (
+            min(a.font_size, b.font_size) / size >= 0.8
+            and shift > 0.45 * size
+            and (a.fill != b.fill or min(a.font_size, b.font_size) / size >= 0.9)
+        ):
+            result.append(group)
+        else:
+            result[-1].extend(group)
+    return result
+
+
 def match_logical_svg(svg, glyphs):
     root = etree.parse(str(svg))
     sidecar = Path(str(svg) + ".positions.json")
@@ -326,38 +373,42 @@ def match_logical_svg(svg, glyphs):
             or candidates[0][0] > max(12, len(text) * 2)
             or (len(candidates) > 1 and candidates[1][0] - candidates[0][0] < 1)
         ):
-            failures.append(
-                dict(id=ident, text=text, reason="missing or ambiguous spatial/source-order mapping")
+            recovered = _span_groups(element, positions.get(ident, []), glyphs, used)
+            if recovered is None:
+                failures.append(
+                    dict(id=ident, text=text, reason="missing or ambiguous spatial/source-order mapping")
+                )
+                continue
+        else:
+            recovered = [candidates[0][1]]
+        for part, group in enumerate(recovered):
+            text = "".join(g.unicode_text for g in group)
+            first = group[0]
+            dx, dy = first.direction
+            if any(abs(g.direction[0] - dx) + abs(g.direction[1] - dy) > 0.001 for g in group):
+                failures.append(dict(id=ident, text=text, reason="inconsistent direction"))
+                continue
+            runs = []
+            for g in group:
+                shift = (g.origin[0] - first.origin[0]) * dy - (g.origin[1] - first.origin[1]) * dx
+                runs.append(RichTextRun(g.unicode_text, g.font_name, g.font_size, shift, g.fill))
+            objects.append(
+                RichTextObject(
+                    ident if len(recovered) == 1 else f"{ident}-source-{part}",
+                    text,
+                    runs,
+                    first.origin,
+                    -math.degrees(math.atan2(dy, dx)),
+                    [g.origin for g in group],
+                    [g.id for g in group],
+                    [ident] if len(recovered) > 1 else [],
+                    first.clip_context,
+                    first.draw_order,
+                    1.0,
+                    group,
+                )
             )
-            continue
-        group = candidates[0][1]
-        text = "".join(g.unicode_text for g in group)
-        first = group[0]
-        dx, dy = first.direction
-        if any(abs(g.direction[0] - dx) + abs(g.direction[1] - dy) > 0.001 for g in group):
-            failures.append(dict(id=ident, text=text, reason="inconsistent direction"))
-            continue
-        runs = []
-        for g in group:
-            shift = (g.origin[0] - first.origin[0]) * dy - (g.origin[1] - first.origin[1]) * dx
-            runs.append(RichTextRun(g.unicode_text, g.font_name, g.font_size, shift, g.fill))
-        objects.append(
-            RichTextObject(
-                ident,
-                text,
-                runs,
-                first.origin,
-                -math.degrees(math.atan2(dy, dx)),
-                [g.origin for g in group],
-                [g.id for g in group],
-                [],
-                first.clip_context,
-                first.draw_order,
-                1.0,
-                group,
-            )
-        )
-        used.update(g.id for g in group)
+            used.update(g.id for g in group)
     # SI omits standalone space-only elements. Preserve source spaces at an
     # existing logical object's boundary without merging any SI text groups.
     owners = {g.id: obj for obj in objects for g in obj.glyphs}

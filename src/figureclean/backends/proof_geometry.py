@@ -594,7 +594,26 @@ def adapt(
         )
         raise ValueError(f"Incomplete SI membership: {details}")
     root = etree.parse(str(logical_svg)).getroot()
+    # Materialize source-verified splits before replacing SI text with native geometry.
+    split_groups = {}
+    for obj in objects:
+        if len(obj.source_frame_ids) == 1 and obj.id != obj.source_frame_ids[0]:
+            split_groups.setdefault(obj.source_frame_ids[0], []).append(obj)
+    for ident, parts in split_groups.items():
+        for node in root.xpath("//*[@id=$ident]", ident=ident):
+            parent = node.getparent()
+            index = parent.index(node)
+            for offset, obj in enumerate(parts):
+                placeholder = etree.Element(node.tag, attrib=dict(node.attrib))
+                placeholder.set("id", obj.id)
+                parent.insert(index + offset, placeholder)
+            parent.remove(node)
+        logical_repairs.append(
+            dict(id=ident, members=[obj.id for obj in parts], kind="source_verified_si_span_split")
+        )
     for repair in logical_repairs:
+        if repair["kind"] == "source_verified_si_span_split":
+            continue
         for ident in repair["members"][1:]:
             for node in root.xpath("//*[@id=$ident]", ident=ident):
                 node.getparent().remove(node)

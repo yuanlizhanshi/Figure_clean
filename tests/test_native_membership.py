@@ -272,3 +272,83 @@ def test_complete_baseline_sequence_recovers_reflow_without_claiming_scripts():
     assert len(candidates) == 1
     assert "".join(g.unicode_text for g in candidates[0][1]) == "P(d)+Q(d)"
     assert not _baseline_candidates("P(d)+Q(x)", obj.glyphs, set(), obj.anchor, "start")
+
+
+@pytest.mark.parametrize("script", [False, True])
+def test_reflowed_spans_recover_reversed_source_runs_without_false_subscript(tmp_path, script):
+    import json
+    from pathlib import Path
+
+    body = logical("HNRNPA3", [8] * 7, [0] * 7).glyphs
+    note = logical("Growth = 0.06", [5.6 if script else 7.2] * 13, [-4] * 13).glyphs
+    for g in note:
+        g.id += 7
+        g.origin = (g.origin[0] + 43, g.origin[1])
+    root = etree.Element("svg")
+    node = etree.SubElement(root, "text", id="label", transform="matrix(1,0,0,1,0,0)")
+    etree.SubElement(node, "tspan").text = "HNRNPA3"
+    etree.SubElement(node, "tspan", style="baseline-shift:sub").text = "Growth = 0.06"
+    path = tmp_path / "reflow.svg"
+    etree.ElementTree(root).write(str(path))
+    positions = [
+        {"text": g.unicode_text, "points_pt": [[g.origin[0] + (7 if g in body else 0), g.origin[1]]]}
+        for g in body + note
+    ]
+    Path(str(path) + ".positions.json").write_text(json.dumps({"label": positions}))
+    groups, failures = match_logical_svg(path, note + body)
+    assert not failures
+    assert len(groups) == (1 if script else 2)
+    assert [g.id for obj in groups for g in obj.glyphs] == list(range(20))
+    assert [g.origin for obj in groups for g in obj.glyphs] == [g.origin for g in body + note]
+    if not script:
+        assert [obj.text for obj in groups] == ["HNRNPA3", "Growth = 0.06"]
+
+
+def test_span_recovery_rejects_ambiguous_source_and_semantic_changes():
+    from dataclasses import replace
+    from figureclean.backends.native_ai import _span_groups
+
+    obj = logical("AB", [8, 8], [0, 0])
+    node = etree.fromstring("<text><tspan>A</tspan><tspan>B</tspan></text>")
+    points = [{"text": g.unicode_text, "points_pt": [g.origin]} for g in obj.glyphs]
+    duplicated = obj.glyphs + [replace(g, id=g.id + 2) for g in obj.glyphs]
+    assert _span_groups(node, points, duplicated, set()) is None
+    assert _span_groups(node, points, obj.glyphs, {0}) is None
+    points[1]["text"] = "C"
+    assert _span_groups(node, points, obj.glyphs, set()) is None
+
+
+def test_split_membership_materializes_all_geometry_objects(tmp_path, monkeypatch):
+    from dataclasses import replace
+    import pymupdf
+    from figureclean.backends import proof_geometry
+
+    whole = logical("AB", [10, 10], [0, -6])
+    parts = [
+        replace(
+            whole,
+            id=f"label-source-{i}",
+            text=g.unicode_text,
+            glyphs=[g],
+            source_glyph_ids=[g.id],
+            source_frame_ids=["label"],
+        )
+        for i, g in enumerate(whole.glyphs)
+    ]
+    monkeypatch.setattr(proof_geometry, "parse_glyphs", lambda data: whole.glyphs)
+    monkeypatch.setattr(proof_geometry, "match_logical_svg", lambda *args: (parts, []))
+    monkeypatch.setattr(proof_geometry, "restore_text_continuity", lambda *args: (parts, []))
+    monkeypatch.setattr(proof_geometry, "resolve_missing_fonts", lambda obj, *args: (obj, []))
+    monkeypatch.setattr(proof_geometry, "configured_text", lambda obj, *args: obj)
+    monkeypatch.setattr(
+        proof_geometry,
+        "text_node",
+        lambda obj, *args, **kwargs: (etree.Element("{http://www.w3.org/2000/svg}text", id=obj.id), {}),
+    )
+    svg = tmp_path / "in.svg"
+    svg.write_text('<svg xmlns="http://www.w3.org/2000/svg"><text id="label">AB</text></svg>')
+    doc = pymupdf.open()
+    doc.new_page(width=100, height=100)
+    scene = proof_geometry.adapt(doc.tobytes(), svg, tmp_path / "out.svg", [])
+    assert [t["id"] for t in scene["texts"]] == [p.id for p in parts]
+    assert scene["logical_repairs"][0]["kind"] == "source_verified_si_span_split"
