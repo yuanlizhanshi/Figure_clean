@@ -92,3 +92,20 @@ SI 可能把相邻标注合并，并将其中一段归一化为上下标；重�
 字号相近、基线差距较大且颜色不同（或字号几乎相同）的片段恢复为独立对象；
 正常缩小的上下标仍保持整体。拆分记录为 `source_verified_si_span_split`。
 这是一种保守恢复规则，并不意味着所有混合样式文字都应该拆分。
+
+## Close legends and detached axis ticks
+
+The inferred right-hand legend padding is now confined to the gap between the
+rightmost data frame and the legend symbols. Previously, subtracting a fixed
+8 pt from the legend's left edge could place the boundary inside the data frame.
+The rightmost X-axis tick then followed the legend transform instead of the data
+transform when resizing. Regression tests cover narrow and wide legend gaps and
+verify that the tick remains attached to the data frame's lower-right corner.
+
+## 紧邻图例与脱离坐标轴的刻度线
+
+推断右侧图例边界时，预留空间现在限制在数据区右缘与图例符号之间。
+此前直接从图例左缘减去 8 pt，可能使边界侵入数据区，导致最右侧 X 轴
+刻度线在调整尺寸时跟随图例移动，而不再跟随数据区。回归测试覆盖不同图例
+间距，并验证刻度线始终连接数据区右下角。该问题涉及刻度线的归属，而非将
+刻度文字转换成轮廓。

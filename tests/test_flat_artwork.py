@@ -149,3 +149,60 @@ def test_native_standalone_combining_accent_has_no_dotted_circle():
         with pymupdf.open(output) as doc:
             assert doc[0].get_text().strip() == "\u0304"
             assert len(doc[0].get_texttrace()[0]["chars"]) == 1
+
+
+def test_rectangular_containment_does_not_flatten_or_clip_enclosed_curves():
+    from figureclean.backends.flat_artwork import geometry, rectangle_contains_path
+
+    region = geometry(etree.fromstring('<rect x="0" y="0" width="100" height="100"/>'))
+    curve = geometry(etree.fromstring('<path d="M10 10 C20 90 80 90 90 10 Z"/>'))
+    assert rectangle_contains_path(region, curve)
+    assert not rectangle_contains_path(curve, region)
+    diagonal = geometry(etree.fromstring('<path d="M0 0 L100 100 L100 0 L0 100 Z"/>'))
+    assert not rectangle_contains_path(diagonal, curve)
+    outside = geometry(etree.fromstring('<path d="M90 90 H101 V99 Z"/>'))
+    assert not rectangle_contains_path(region, outside)
+
+
+def test_enclosed_path_preserves_original_geometry_when_boolean_engine_would_fail(tmp_path, monkeypatch):
+    data = "M2 2 C8 38 32 38 38 2 Z"
+
+    def forbidden(*args):
+        raise AssertionError("Contained geometry must not enter Boolean clipping")
+
+    monkeypatch.setattr(flat, "boolean", forbidden)
+    tree, report = flatten(
+        tmp_path,
+        monkeypatch,
+        '<defs><clipPath id="c"><rect width="40" height="40"/></clipPath></defs>'
+        f'<g clip-path="url(#c)"><path id="curve" d="{data}" fill="red"/></g>',
+    )
+    node = tree.xpath('//*[@id="curve"]')[0]
+    assert node.get("d") == data
+    assert not node.get("clip-path")
+    assert report["vector_rasterized"] is False
+
+
+@pytest.mark.parametrize("clip_id,allowed", [("panel0_viewport", True), ("data_clip", False)])
+def test_page_text_overflow_warning_keeps_text_but_not_arbitrary_clips(
+    tmp_path, monkeypatch, clip_id, allowed
+):
+    source, target = tmp_path / "source.svg", tmp_path / "out.svg"
+    source.write_text(
+        f'<svg xmlns="{SVG}"><defs><clipPath id="{clip_id}"><rect width="10" height="10"/>'
+        f'</clipPath></defs><g clip-path="url(#{clip_id})"><text id="t" font-size="8">'
+        'log<tspan font-size="5.6">2</tspan>FC</text></g></svg>'
+    )
+    monkeypatch.setattr(flat.subprocess, "run", lambda *a, **kw: SimpleNamespace(stdout="t,8,2,8,4"))
+    if not allowed:
+        with pytest.raises(ValueError, match="Partially clipped"):
+            flat.flatten_artwork(source, target, "inkscape", {}, warn_page_text_clip=True)
+        return
+    report = flat.flatten_artwork(source, target, "inkscape", {}, warn_page_text_clip=True)
+    tree = etree.parse(str(target))
+    texts = tree.xpath('//*[local-name()="text"]')
+    assert len(texts) == 1
+    assert "".join(texts[0].itertext()) == "log2FC"
+    assert texts[0][0].get("font-size") == "5.6"
+    assert not tree.xpath('//*[@clip-path] | //*[local-name()="g"]')
+    assert any("outside the panel" in c.get("warning", "") for c in report["changes"])

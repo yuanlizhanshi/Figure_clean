@@ -35,7 +35,10 @@ class WorkerLimits:
     @classmethod
     def from_environment(cls):
         """Read explicitly configured limits without accepting arbitrary commands."""
-        return cls(**json.loads(os.environ.get("FIGURECLEAN_WORKER_LIMITS", "{}")))
+        try:
+            return cls(**json.loads(os.environ.get("FIGURECLEAN_WORKER_LIMITS", "{}")))
+        except (json.JSONDecodeError, TypeError) as exc:
+            raise ValueError(f"Invalid FIGURECLEAN_WORKER_LIMITS configuration: {exc}") from exc
 
 
 class WorkerFailure(RuntimeError):

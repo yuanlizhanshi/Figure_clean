@@ -15,6 +15,7 @@ import time
 from fontTools.pens.boundsPen import BoundsPen
 from fontTools.svgLib.path import parse_path
 import kiwisolver as kiwi
+from .layout_solver import Solver as LinearSolver
 from lxml import etree
 import pymupdf
 from shapely.geometry import box as shapely_box, Polygon
@@ -46,6 +47,7 @@ class LayoutConfig:
     wrap_long_titles: bool = True
     auto_reduce_tick_fonts: bool = True
     allow_overlap_warnings: bool = True
+    unrecognized_layout: str = "error"
     allow_size_expansion: bool = True
     min_panel_gap_mm: float = 2
     outer_margin_pt: float = 2
@@ -60,6 +62,8 @@ class LayoutConfig:
     annotations: dict | None = None
 
     def __post_init__(self):
+        if self.unrecognized_layout not in ("error", "preserve"):
+            raise ValueError("unrecognized_layout must be error or preserve")
         if self.automatic_text_gap is None:
             self.automatic_text_gap = self.min_text_gap_pt is None
         if self.min_text_gap_pt is None:
@@ -511,7 +515,10 @@ def detect_panels(pdf_bytes, config):
                 len({round(d["rect"].y0, 1) for d in aligned}) >= 3
                 and len({tuple(d["fill"]) for d in aligned}) > 1
             ):
-                boundary = min(d["rect"].x0 for d in aligned) - 8
+                symbol_left = min(d["rect"].x0 for d in aligned)
+                # Legend padding must remain in the gap, never inside the data
+                # frame: otherwise its rightmost tick follows the legend transform.
+                boundary = max(symbol_left - 8, (edge + symbol_left) / 2)
                 for p in accepted:
                     p["shared_right_boundary"] = boundary
                     p["evidence"].append("external_colored_legend_symbols")
@@ -811,6 +818,24 @@ def title_attachment(entries, texts):
 
 
 def optimize_scene(svg, scene, result, pdf_bytes, config):
+    """Retain a complete source scene when authorized layout attempts cannot finish."""
+    config = config if isinstance(config, LayoutConfig) else LayoutConfig(**config)
+    original_svg = Path(svg).read_bytes()
+    original_result = copy.deepcopy(result)
+    try:
+        return attempt_layout(svg, scene, result, pdf_bytes, config)
+    except LayoutInfeasible as exc:
+        Path(svg).write_bytes(original_svg)
+        result.clear()
+        result.update(original_result)
+        if config.unrecognized_layout != "preserve" or not config.allow_overlap_warnings:
+            raise
+        report = preserve_unrecognized_layout(svg, original_result, result, config, str(exc))
+        report["unresolved_issues"] = copy.deepcopy(exc.issues)
+        return report
+
+
+def attempt_layout(svg, scene, result, pdf_bytes, config):
     """Prefer generous spacing; compact only implicit defaults transactionally."""
     config = config if isinstance(config, LayoutConfig) else LayoutConfig(**config)
     original_svg = Path(svg).read_bytes()
@@ -905,6 +930,59 @@ def optimize_scene(svg, scene, result, pdf_bytes, config):
         result.update(candidate)
         return report
     raise last_error
+
+
+def preserve_unrecognized_layout(svg, original, result, config, reason):
+    """Retain configured typography and source transforms when ownership is unknown."""
+    root = etree.parse(str(svg)).getroot()
+    group = root.xpath('//*[@id="figureclean-uniform-scale"]')[0]
+    ids = {n.get("id"): n for n in root.iter() if n.get("id")}
+    scale, offset = original["scale"], original["offset_pt"]
+    graphics = []
+    for node in group:
+        kind = etree.QName(node).localname
+        if kind == "text":
+            continue
+        bounds = visible_svg_bounds(node, ids)
+        if bounds is None:
+            raise LayoutInfeasible(f"Empty unknown graphic {node.get('id')}")
+        graphics.append(
+            dict(
+                id=node.get("id"),
+                panel=None,
+                bounds=bounds,
+                kind=kind,
+                final_bounds=[v * scale + offset[i % 2] for i, v in enumerate(bounds)],
+                affine=[scale, 0, 0, scale, *offset],
+            )
+        )
+    retained = copy.deepcopy(original)
+    collisions = collision_records(retained["texts"])
+    report = dict(
+        mode=config.mode,
+        config=asdict(config),
+        status="retained_source_layout",
+        recognition_failure=reason,
+        optimization_applied=False,
+        panels=[],
+        graph=[],
+        graphics=graphics,
+        collisions_before=collisions,
+        collisions_after=collisions,
+        remaining_collisions=len(collisions),
+        original_graphic_objects=len(graphics),
+        final_graphic_objects=len(graphics),
+        artboard_overflow=retained["layout"].get("artboard_overflow", []),
+    )
+    retained["optimization"] = report
+    retained["quality_status"] = "PASS_WITH_WARNINGS"
+    retained.setdefault("warnings", []).append(
+        "Automatic layout could not be completed; retained source geometry and requested "
+        f"typography without regrouping or reducing fonts. Manual layout review required: {reason}"
+    )
+    result.clear()
+    result.update(retained)
+    return report
 
 
 def _optimize_scene(svg, scene, result, pdf_bytes, config, *, tick_scales=None, expand_width=False):
@@ -1119,7 +1197,21 @@ def _optimize_scene(svg, scene, result, pdf_bytes, config, *, tick_scales=None, 
             [g for g in entries if g["role"] == "TopDecoration"], key=lambda g: g["original_origin"][1]
         )
         p["headers"] = [g["id"] for g in headers]
-        headerheight = sum(max(th(texts[g["id"]]), g.get("symbol_height_pt", 0)) + gap for g in headers)
+        for g in headers:
+            text = texts[g["id"]]
+            origin_y = text["expected_origins_pt"][0][1]
+            low = text["bbox_pt"][1] - origin_y
+            high = text["bbox_pt"][3] - origin_y
+            marks = [mark for mark in graphics if mark.get("attached_text") == g["id"]]
+            combined_low = min(
+                [low] + [(mark["bounds"][1] - g["original_origin"][1]) * scale for mark in marks]
+            )
+            combined_high = max(
+                [high] + [(mark["bounds"][3] - g["original_origin"][1]) * scale for mark in marks]
+            )
+            g["header_ink_height_pt"] = combined_high - combined_low
+            g["header_text_inset_pt"] = low - combined_low
+        headerheight = sum(g["header_ink_height_pt"] + gap for g in headers)
         p["margin_constants"] = [
             ywidth + titley + 2 * gap if ywidth or titley else gap,
             headerheight + gap,
@@ -1148,7 +1240,7 @@ def _optimize_scene(svg, scene, result, pdf_bytes, config, *, tick_scales=None, 
             )
     cols = max(p["column"] for p in panels) + 1
     rows = max(p["row"] for p in panels) + 1
-    solver = kiwi.Solver()
+    solver = LinearSolver()
     factor = kiwi.Variable("uniform_data_scale")
     finalheight = kiwi.Variable("figure_height")
     finalwidth = kiwi.Variable("figure_width")
@@ -1381,6 +1473,8 @@ def _optimize_scene(svg, scene, result, pdf_bytes, config, *, tick_scales=None, 
             solver.addConstraint((v == height / rows) | "weak")
         solver.updateVariables()
     except kiwi.UnsatisfiableConstraint as exc:
+        if exc.args:
+            context = next((scope for c, scope, _ in constraint_records if c is exc.args[0]), context)
         diagnosis = dict(
             type="linear_model_conflict",
             context=context,
@@ -1394,7 +1488,7 @@ def _optimize_scene(svg, scene, result, pdf_bytes, config, *, tick_scales=None, 
             size_estimate=None,
             suggestions=["Adjust the explicit size constraints", "Split the composition into fewer columns"],
         )
-        relaxed = kiwi.Solver()
+        relaxed = LinearSolver()
         try:
             for constraint, _, target in constraint_records:
                 if not target:
@@ -1628,8 +1722,8 @@ def _optimize_scene(svg, scene, result, pdf_bytes, config, *, tick_scales=None, 
         for ident in p["headers"]:
             g = next(g for g in entries if g["id"] == ident)
             t = texts[ident]
-            g["desired_bbox_top"] = header_y
-            header_y += max(t["bbox_pt"][3] - t["bbox_pt"][1], g.get("symbol_height_pt", 0)) + gap
+            g["desired_bbox_top"] = header_y + g["header_text_inset_pt"]
+            header_y += g["header_ink_height_pt"] + gap
         for g in entries:
             t = texts[g["id"]]
             bb = t["bbox_pt"]

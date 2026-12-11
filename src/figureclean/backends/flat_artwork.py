@@ -48,6 +48,25 @@ def boolean(a, b, operation=pathops.PathOp.INTERSECTION):
     return pathops.op(a, b, operation)
 
 
+def rectangle_contains_path(region, shape):
+    """Prove containment without Boolean operations on already enclosed artwork."""
+    segments = list(region.segments)
+    if not 5 <= len(segments) <= 6 or segments[0][0] != "moveTo" or segments[-1][0] != "closePath":
+        return False
+    if any(command != "lineTo" for command, _ in segments[1:-1]):
+        return False
+    points = [tuple(args[0]) for command, args in segments[:-1]]
+    if points[-1] == points[0]:
+        points.pop()
+    if len(points) != 4 or len(set(points)) != 4:
+        return False
+    if any(a[0] != b[0] and a[1] != b[1] for a, b in zip(points, points[1:] + points[:1])):
+        return False
+    left, top, right, bottom = region.bounds
+    x0, y0, x1, y1 = shape.bounds
+    return left <= x0 <= x1 <= right and top <= y0 <= y1 <= bottom
+
+
 def svg_path(path):
     path = pathops.Path(path)
     path.convertConicsToQuads(0.001)
@@ -113,7 +132,7 @@ def resolve_atomic_knockout(node):
     return True
 
 
-def flatten_artwork(source, target, inkscape, env):
+def flatten_artwork(source, target, inkscape, env, *, warn_page_text_clip=False):
     """Produce ungrouped artwork or fail without changing the source file."""
     root = etree.parse(str(source)).getroot()
     changes = fold_image_masks(root)
@@ -268,6 +287,26 @@ def flatten_artwork(source, target, inkscape, env):
             for clip in active:
                 outside = boolean(probe, clip, pathops.PathOp.DIFFERENCE)
                 if abs(outside.area) > 1e-4:
+                    refs = [
+                        properties(parent).get("clip-path", "none")
+                        for parent in [node, *node.iterancestors()]
+                        if properties(parent).get("clip-path", "none") != "none"
+                    ]
+                    if (
+                        warn_page_text_clip
+                        and refs
+                        and all(re.fullmatch(r"url\(#panel\d+_viewport\)", ref) for ref in refs)
+                    ):
+                        changes.append(
+                            dict(
+                                kind="page_text_clip_released_with_warning",
+                                id=node.get("id"),
+                                warning=f"{node.get('id')}: text crosses its panel boundary. "
+                                "Retained the complete editable text and released page clipping; "
+                                "previously hidden text may be visible outside the panel. Review placement.",
+                            )
+                        )
+                        break
                     raise ValueError(
                         f"Partially clipped editable text cannot be released safely: {node.get('id')}"
                     )
@@ -317,7 +356,9 @@ def flatten_artwork(source, target, inkscape, env):
             )
             parts.append((stroke, paint["stroke"], paint.get("stroke-opacity", "1"), "stroke"))
         if all(
-            abs(boolean(shape, region, pathops.PathOp.DIFFERENCE).area) < 1e-7 for shape, _, _, _ in parts
+            rectangle_contains_path(region, shape)
+            or abs(boolean(shape, region, pathops.PathOp.DIFFERENCE).area) < 1e-7
+            for shape, _, _, _ in parts
         ):
             output.append(clone)
             return

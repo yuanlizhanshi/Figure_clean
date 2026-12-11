@@ -596,7 +596,7 @@ function updateProperties() {
     $("stroke").value = p.stroke_config.target_width_pt ? p.stroke_config.target_width_pt * scale : "";
     $("apply-color").checked = !!p.typography_config.text_color;
     $("color").value = p.typography_config.text_color || "#000000";
-    $("optimize").checked = p.mode !== "scientific" || !!Object.keys(p.layout_config).length;
+    $("optimize").checked = p.layout_config?.mode !== "fixed";
     $("annotation-mode").value = p.layout_config?.annotations?.mode || (p.mode === "scientific" ? "preserve" : "smart");
     const previous = $("annotation-id").value;
     $("annotation-id").replaceChildren(new Option("Select annotation", ""));
@@ -877,8 +877,12 @@ for (const [id, key] of [
       if (id === "w" || id === "h") {
         if (value <= 0) throw Error("Dimensions must be positive");
         const ratio = value / p[key];
+        const centerX = p.x_pt + p.width_pt / 2;
+        const centerY = p.y_pt + p.height_pt / 2;
         p.width_pt *= ratio;
         p.height_pt *= ratio;
+        p.x_pt = centerX - p.width_pt / 2;
+        p.y_pt = centerY - p.height_pt / 2;
         if (p.source_id) {
           ids.push(p.id);
           metadata[p.id] = { ...(metadata[p.id] || {}), stale: true };
@@ -1046,11 +1050,11 @@ function layers() {
   }
 }
 async function apply(all = false) {
-  const panels = all ? project.panels : chosen().filter((p) => p.source_id);
-  if (!panels.length) throw Error("Select a PDF panel first.");
+  const panels = (all ? project.panels : chosen()).filter((p) => p.source_id && !p.locked);
+  if (!panels.length) throw Error("Select an unlocked PDF panel first.");
   status("Applying typography and optimizing layout…", false, true);
   for (const p of panels) {
-    p.mode = $("optimize").checked ? "scientific" : $("mode").value;
+    p.mode = $("mode").value;
     p.formatting_width_pt = p.width_pt;
     p.typography_config = {
       mode: $("font-mode").value,
@@ -1068,9 +1072,12 @@ async function apply(all = false) {
     p.stroke_config = $("stroke").value
       ? { mode: "target", target_width_pt: +$("stroke").value }
       : {};
-    p.layout_config = $("optimize").checked
-      ? { mode: "flexible_height", preserve_data_aspect_ratio: "always", annotations: { ...(p.layout_config?.annotations || {}), mode: $("annotation-mode").value } }
-      : {};
+    p.layout_config = {
+      ...(p.layout_config || {}),
+      mode: $("optimize").checked ? "flexible_height" : "fixed",
+      preserve_data_aspect_ratio: "always",
+      annotations: { ...(p.layout_config?.annotations || {}), mode: $("annotation-mode").value },
+    };
   }
   commit();
   for (const p of panels) await recompute(p.id);

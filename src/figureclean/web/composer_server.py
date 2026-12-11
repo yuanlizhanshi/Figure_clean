@@ -50,7 +50,7 @@ async def invalid(request, error):
     return JSONResponse(
         {
             "detail": str(error),
-            "quality_status": getattr(error, "quality_status", "FAILED"),
+            "quality_status": getattr(error, "quality_status", "INVALID_INPUT"),
             "issues": getattr(error, "issues", []),
         },
         status_code=422,
@@ -108,11 +108,13 @@ def submit(fn):
                     raise WorkerCancelled("Conversion cancelled")
                 publication = result.pop("_publication", None)
                 if publication:
-                    pid, name, project = publication
+                    pid, name, project, base_digest = publication
                     current = get_project(pid)
-                    if project_digest(current.project) != project_digest(project):
+                    if project_digest(current.project) != base_digest:
                         raise ValueError("Project changed during export; export the current revision")
                     register_export(current.workspace, name, project)
+                    atomic_bytes(current.workspace / "autosave.json", json.dumps(project).encode())
+                    current.project = copy.deepcopy(project)
                 jobs[jid] = dict(
                     status="done",
                     quality_status=result.get("quality_status", "UNVERIFIED"),
@@ -202,8 +204,12 @@ def source_preview(pid: str, sid: str):
 
 @app.post("/api/projects/{pid}/preview")
 def panel_preview(pid: str, payload: dict):
+    if not isinstance(payload.get("project"), dict):
+        raise ValueError("Missing or malformed preview project")
     obj = snapshot(get_project(pid), payload["project"])
-    panel = next(p for p in obj.project["panels"] if p["id"] == payload["panel_id"])
+    panel = next((p for p in obj.project["panels"] if p["id"] == payload.get("panel_id")), None)
+    if panel is None:
+        raise ValueError("Unknown panel_id")
 
     def work(cancellation):
         token = uuid.uuid4().hex
@@ -229,15 +235,14 @@ def export(pid: str, payload: dict):
     current = get_project(pid)
     obj = snapshot(current, payload)
     with lock:
-        current.project = copy.deepcopy(obj.project)
-        save(current)
+        base_digest = project_digest(current.project)
 
     def work(cancellation):
         name = uuid.uuid4().hex
         outcome = run_operation(obj.workspace, obj.project, "export", name=name, cancel=cancellation)
         return dict(
             **outcome,
-            _publication=(pid, name, obj.project),
+            _publication=(pid, name, obj.project, base_digest),
             download=f"/api/projects/{pid}/files/{name}.ai",
             preview=f"/api/projects/{pid}/files/{name}.png",
             report=f"/api/projects/{pid}/files/{name}.report.json",
@@ -277,7 +282,8 @@ def download(pid: str, name: str):
     if Path(name).name != name or not (obj.workspace / name).is_file():
         raise HTTPException(404)
     validate_download(obj.workspace, name, obj.project)
-    return FileResponse(obj.workspace / name, filename=name if not name.endswith(".png") else None)
+    filename = "figureclean-project.figureclean" if name.endswith(".figureclean") else name
+    return FileResponse(obj.workspace / name, filename=filename if not name.endswith(".png") else None)
 
 
 @app.post("/api/projects/{pid}/save")

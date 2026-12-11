@@ -371,7 +371,8 @@ def test_categorical_axis_labels_keep_original_attachment(tmp_path):
     assert report["remaining_collisions"] == 0
 
 
-def test_legend_mark_moves_with_label_without_rasterization(tmp_path):
+@pytest.mark.parametrize("final_height", [3, 6, 10])
+def test_legend_mark_moves_with_label_without_rasterization(tmp_path, final_height):
     svg, scene, result, pdf = fixture_scene(tmp_path)
     root = etree.parse(str(svg))
     group = root.getroot()[0]
@@ -383,7 +384,7 @@ def test_legend_mark_moves_with_label_without_rasterization(tmp_path):
         dict(
             id="legend",
             text="Group A",
-            bbox_pt=box[:],
+            bbox_pt=[80, 20 - final_height, 104, 20],
             expected_origins_pt=[[80, 20]],
             anchor_pt=[80, 20],
             sizes_pt=[8],
@@ -986,3 +987,92 @@ def test_colored_legend_boxes_do_not_prove_a_bar_axis():
             page.draw_line((tick, 170), (tick, 173))
         with pytest.raises(LayoutInfeasible, match="No sufficiently supported"):
             detect_panels(doc.tobytes(), LayoutConfig())
+
+
+@pytest.mark.parametrize("legend_gap", [4, 6, 16])
+def test_close_legend_does_not_capture_rightmost_axis_tick(tmp_path, legend_gap):
+    from figureclean.layout import shared_right_decoration
+
+    path, scene, result, pdf = fixture_scene(tmp_path)
+    doc = pymupdf.open(stream=pdf, filetype="pdf")
+    page = doc[0]
+    page.draw_line((170, 160), (170, 163))
+    for y, color in zip([50, 80, 110], [(1, 0, 0), (0, 1, 0), (0, 0, 1)]):
+        page.draw_rect((170 + legend_gap, y, 174 + legend_gap, y + 4), fill=color)
+    panels = detect_panels(doc.tobytes(), LayoutConfig())
+    assert len(panels) == 1
+    assert 170 < panels[0]["shared_right_boundary"] < 170 + legend_gap
+    assert not shared_right_decoration([170, 160, 170, 163], panels)
+    assert shared_right_decoration([170 + legend_gap, 50, 174 + legend_gap, 54], panels)
+    root = etree.parse(str(path))
+    etree.SubElement(
+        root.getroot()[0],
+        f"{{{SVG}}}path",
+        id="edge-tick",
+        d="M170 160 V163",
+        transform=f"scale({PX})",
+        style="fill:none;stroke:#000000",
+    )
+    root.write(str(path))
+    report = optimize_scene(path, scene, result, doc.tobytes(), LayoutConfig())
+    tick = next(g for g in report["graphics"] if g["id"] == "edge-tick")
+    panel = report["panels"][0]
+    assert tick["panel"] == panel["id"]
+    assert tick["final_bounds"][0] == pytest.approx(panel["data_bounds"][2])
+    assert tick["final_bounds"][1] == pytest.approx(panel["data_bounds"][3])
+
+
+def test_unrecognized_layout_preserves_geometry_and_requested_typography(tmp_path):
+    svg, scene, result, pdf = fixture_scene(tmp_path)
+    document = pymupdf.open()
+    document.new_page(width=200, height=200)
+    original = svg.read_bytes()
+    before = copy.deepcopy(result)
+    report = optimize_scene(
+        svg, scene, result, document.tobytes(), LayoutConfig(unrecognized_layout="preserve")
+    )
+    assert svg.read_bytes() == original
+    assert result["texts"] == before["texts"]
+    assert result["final_size_pt"] == before["final_size_pt"]
+    assert report["status"] == "retained_source_layout"
+    assert not report["optimization_applied"]
+    assert report["original_graphic_objects"] == report["final_graphic_objects"] == 1
+    assert result["quality_status"] == "PASS_WITH_WARNINGS"
+
+
+@pytest.mark.parametrize(
+    "reason", ["Graphics exceed assigned panel", "Current layout model could not satisfy constraints"]
+)
+def test_layout_failure_warns_without_partial_scene_changes(tmp_path, monkeypatch, reason):
+    import figureclean.layout as module
+
+    svg, scene, result, pdf = fixture_scene(tmp_path)
+    original = svg.read_bytes()
+    before = copy.deepcopy(result)
+
+    def fail(*args):
+        svg.write_text("partial invalid scene")
+        result["texts"].clear()
+        raise LayoutInfeasible(reason)
+
+    monkeypatch.setattr(module, "attempt_layout", fail)
+    report = optimize_scene(svg, scene, result, pdf, LayoutConfig(unrecognized_layout="preserve"))
+    assert svg.read_bytes() == original
+    assert result["texts"] == before["texts"]
+    assert result["final_size_pt"] == before["final_size_pt"]
+    assert result["quality_status"] == "PASS_WITH_WARNINGS"
+    assert report["recognition_failure"] == reason
+    assert report["optimization_applied"] is False
+
+
+def test_unexpected_programming_error_is_not_layout_warning(tmp_path, monkeypatch):
+    import figureclean.layout as module
+
+    svg, scene, result, pdf = fixture_scene(tmp_path)
+
+    def fail(*args):
+        raise RuntimeError("unexpected writer defect")
+
+    monkeypatch.setattr(module, "attempt_layout", fail)
+    with pytest.raises(RuntimeError, match="unexpected writer defect"):
+        optimize_scene(svg, scene, result, pdf, LayoutConfig(unrecognized_layout="preserve"))

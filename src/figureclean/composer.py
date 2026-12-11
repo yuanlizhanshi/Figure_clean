@@ -88,7 +88,13 @@ class FigureComposer:
         digest = hashlib.sha256(data).hexdigest()
         target = self.workspace / "assets" / (digest + ".pdf")
         sources = []
-        with pymupdf.open(stream=data, filetype="pdf") as doc:
+        try:
+            document = pymupdf.open(stream=data, filetype="pdf")
+        except pymupdf.FileDataError as exc:
+            raise ValueError("INVALID_INPUT: invalid PDF") from exc
+        with document as doc:
+            if len(doc) == 0:
+                raise ValueError("INVALID_INPUT: PDF has no pages")
             if doc.needs_pass or len(doc) > 200:
                 raise ValueError("Use an unencrypted PDF with at most 200 pages")
             validate_pdf_resources(data)
@@ -147,6 +153,12 @@ class FigureComposer:
             panel["layout_config"] = dict(mode="flexible_height")
 
     def validate(self):
+        try:
+            return self._validate()
+        except (KeyError, TypeError, AttributeError) as exc:
+            raise ValueError(f"Malformed project: {exc}") from exc
+
+    def _validate(self):
         p = self.project
         if p.get("version") != 1 or len(p["panels"]) > 100:
             raise ValueError("Unsupported project version or more than 100 panels")
@@ -207,6 +219,13 @@ class FigureComposer:
 
     @classmethod
     def open_project(cls, path, *, workspace=None):
+        try:
+            return cls._open_project(path, workspace=workspace)
+        except (zipfile.BadZipFile, KeyError, TypeError, AttributeError) as exc:
+            raise ValueError(f"Invalid project archive: {exc}") from exc
+
+    @classmethod
+    def _open_project(cls, path, *, workspace=None):
         obj = cls(workspace=workspace)
         with zipfile.ZipFile(path) as archive:
             infos = archive.infolist()
@@ -309,6 +328,7 @@ class FigureComposer:
             json.dumps(settings, sort_keys=True).encode()
             + Path(__file__).read_bytes()
             + Path(__file__).with_name("layout.py").read_bytes()
+            + Path(__file__).with_name("layout_solver.py").read_bytes()
             + Path(__file__).with_name("scaling.py").read_bytes()
             + Path(__file__).with_name("text").joinpath("spacing.py").read_bytes()
             + Path(__file__).with_name("annotations.py").read_bytes()
@@ -355,7 +375,7 @@ class FigureComposer:
             if text["id"] in replaced:
                 text["intentional_change"] = True
         atomic_bytes(folder / "typography.json", json.dumps(result).encode())
-        if scientific and panel["layout_config"]:
+        if scientific and panel["layout_config"] and panel["layout_config"].get("mode") != "fixed":
             audit.run(
                 "layout_optimizer",
                 optimize_scene,
@@ -363,7 +383,7 @@ class FigureComposer:
                 scene,
                 result,
                 single_data,
-                LayoutConfig(**panel["layout_config"]),
+                LayoutConfig(**({"unrecognized_layout": "preserve"} | panel["layout_config"])),
             )
         if result.get("warnings"):
             result["warnings"] = list(dict.fromkeys(result["warnings"]))
@@ -477,6 +497,7 @@ class FigureComposer:
         svg = folder / "figure.svg"
         svg.write_bytes(etree.tostring(root, xml_declaration=True, encoding="utf-8"))
         candidate = folder / "figure.ai"
+        runtime.cleanup_options["warn_page_text_clip"] = True
         runtime.write(svg, candidate)
         checks = native_check(candidate, expected)
         with pymupdf.open(candidate) as doc:
@@ -488,6 +509,11 @@ class FigureComposer:
             preview_dpi = min(300, max(1, int(72 * math.sqrt(30_000_000 / (w * h)))))
             doc[0].get_pixmap(dpi=preview_dpi).save(str(folder / "preview.png"))
         warnings = [f"{p['name']}: {warning}" for p in reports for warning in p["result"].get("warnings", [])]
+        warnings.extend(
+            change["warning"]
+            for change in runtime.last_cleanup.get("flat_artwork", {}).get("changes", [])
+            if change.get("warning")
+        )
         overlaps = panel_overlap_warnings(self.project["panels"])
         warnings.extend(
             f"Panel bounds overlap: {entry['first']} / {entry['second']}. Review placement after size changes; export retained all objects."

@@ -374,7 +374,13 @@ class NativeRuntime:
             flat = output.with_suffix(".flat.svg")
             logger.info("Stage: resolving clips and flattening final artwork")
             try:
-                flat_report = flatten_artwork(geometry, flat, self.inkscape, self.env)
+                flat_report = flatten_artwork(
+                    geometry,
+                    flat,
+                    self.inkscape,
+                    self.env,
+                    warn_page_text_clip=self.cleanup_options.get("warn_page_text_clip", False),
+                )
             except Exception as exc:
                 raise ExportError("ANIM_OUTPUT", "flat artwork", str(exc)) from exc
             self.last_cleanup["flat_artwork"] = flat_report
