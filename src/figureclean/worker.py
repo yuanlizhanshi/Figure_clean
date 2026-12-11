@@ -18,15 +18,16 @@ import uuid
 class WorkerLimits:
     timeout_seconds: float = 600
     cpu_seconds: int = 600
+    cpu_cores: int = 2
     memory_mb: int = 8192
     output_mb: int = 1024
     isolate_network: bool = True
 
     def __post_init__(self):
-        for value in (self.timeout_seconds, self.cpu_seconds, self.memory_mb, self.output_mb):
+        for value in (self.timeout_seconds, self.cpu_seconds, self.cpu_cores, self.memory_mb, self.output_mb):
             if isinstance(value, bool) or not math.isfinite(value) or value <= 0:
                 raise ValueError("Worker limits must be finite and positive")
-        for value in (self.cpu_seconds, self.memory_mb, self.output_mb):
+        for value in (self.cpu_seconds, self.cpu_cores, self.memory_mb, self.output_mb):
             if not isinstance(value, int):
                 raise ValueError("CPU, memory and output limits must be positive integers")
         if not isinstance(self.isolate_network, bool):
@@ -110,7 +111,13 @@ def run_operation(workspace, project, operation, *, panel_id=None, name=None, li
         )
         log_path = workspace / ("worker-" + folder.name + ".log")
         environment = dict(os.environ)
-        environment.update(OMP_NUM_THREADS="1", OPENBLAS_NUM_THREADS="1", MKL_NUM_THREADS="1")
+        environment.update(
+            OMP_NUM_THREADS="1",
+            OPENBLAS_NUM_THREADS="1",
+            MKL_NUM_THREADS="1",
+            NUMEXPR_NUM_THREADS="1",
+            VECLIB_MAXIMUM_THREADS="1",
+        )
         container = "figureclean-worker-" + uuid.uuid4().hex
         environment.update(
             FIGURECLEAN_WORKER_CONTAINER=container,
@@ -118,6 +125,8 @@ def run_operation(workspace, project, operation, *, panel_id=None, name=None, li
             FIGURECLEAN_WORKER_LIMITS=json.dumps(vars(limits)),
         )
         started = time.monotonic()
+        peak_rss = 0
+        last_sample = 0
         with log_path.open("wb") as log:
             process = subprocess.Popen(
                 _command(
@@ -133,6 +142,11 @@ def run_operation(workspace, project, operation, *, panel_id=None, name=None, li
                 while process.poll() is None:
                     if cancel is not None and cancel.is_set():
                         raise WorkerCancelled("Conversion cancelled")
+                    if time.monotonic() - last_sample >= 0.5:
+                        last_sample = time.monotonic()
+                        peak_rss = max(peak_rss, process_group_rss(process.pid))
+                        if peak_rss > limits.memory_mb * 1024**2:
+                            raise WorkerFailure("Worker process group exceeded the aggregate memory budget")
                     if time.monotonic() - started > limits.timeout_seconds:
                         raise WorkerFailure(f"Conversion exceeded {limits.timeout_seconds:g} seconds")
                     time.sleep(0.05)
@@ -147,7 +161,11 @@ def run_operation(workspace, project, operation, *, panel_id=None, name=None, li
                         quality_status=result.get("quality_status", "FAILED"),
                         issues=result.get("issues", []),
                     )
-                result["worker"] = dict(seconds=time.monotonic() - started, log=log_path.name)
+                result["worker"] = dict(
+                    seconds=time.monotonic() - started,
+                    log=log_path.name,
+                    sampled_peak_process_group_rss_bytes=peak_rss,
+                )
                 return result
             finally:
                 # Kill remaining backend descendants even after the parent exits.
@@ -156,11 +174,32 @@ def run_operation(workspace, project, operation, *, panel_id=None, name=None, li
                     _stop_container(container)
 
 
+def process_group_rss(group):
+    """Conservatively sum resident pages in this worker's process group only."""
+    if os.name != "posix" or not Path("/proc").exists():
+        return 0
+    total = 0
+    page_size = os.sysconf("SC_PAGE_SIZE")
+    for entry in Path("/proc").iterdir():
+        if not entry.name.isdigit():
+            continue
+        try:
+            fields = (entry / "stat").read_text().rsplit(")", 1)[1].split()
+            if int(fields[2]) == group:
+                total += int((entry / "statm").read_text().split()[1]) * page_size
+        except (FileNotFoundError, ProcessLookupError, PermissionError, IndexError, ValueError):
+            continue
+    return total
+
+
 def _limits(settings):
     if os.name != "posix":
         raise WorkerFailure("Resource-limited workers require Linux/WSL")
     import resource
 
+    if hasattr(os, "sched_setaffinity"):
+        allowed = sorted(os.sched_getaffinity(0))
+        os.sched_setaffinity(0, allowed[: settings.get("cpu_cores", 2)])
     for kind, value in (
         (resource.RLIMIT_CPU, int(settings["cpu_seconds"])),
         (resource.RLIMIT_AS, int(settings["memory_mb"]) * 1024**2),
@@ -189,6 +228,8 @@ def execute(request):
         return dict(
             size=report["final_size_pt"],
             optimization=report.get("optimization"),
+            layout_status=report.get("layout_status", "UNVERIFIED"),
+            layout_v2=report.get("layout_v2"),
             annotation_layout=report.get("annotation_layout"),
             texts=report.get("texts", []),
             final_size_pt=report["final_size_pt"],

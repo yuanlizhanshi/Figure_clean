@@ -380,6 +380,7 @@ class NativeRuntime:
                     self.inkscape,
                     self.env,
                     warn_page_text_clip=self.cleanup_options.get("warn_page_text_clip", False),
+                    retain_all_text_clips=self.cleanup_options.get("retain_all_text_clips", False),
                 )
             except Exception as exc:
                 raise ExportError("ANIM_OUTPUT", "flat artwork", str(exc)) from exc

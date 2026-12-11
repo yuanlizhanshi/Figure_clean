@@ -164,6 +164,19 @@
           ><input id="optimize" type="checkbox" checked /> Optimize layout · allow
           taller panel</label
         >
+        <label>Layout engine / 排版引擎
+          <select id="layout-engine"><option value="legacy">Compatible / 兼容版</option><option value="v2">V2 experimental / 实验版</option></select>
+        </label>
+        <details><summary>Semantic inspector / 结构检查</summary>
+          <p id="semantic-status">Apply V2 to inspect structure.</p>
+          <label><input type="checkbox" id="semantic-bounds" /> Show object bounds / 显示边界</label>
+          <select id="semantic-id"><option value="">Select object</option></select>
+          <p id="semantic-evidence"></p>
+          <button id="semantic-lock">Toggle object lock / 切换对象锁定</button>
+          <label>Parent plot / 所属绘图区<select id="semantic-parent"></select></label>
+          <button id="semantic-assign">Set parent and recheck / 设置归属并重算</button>
+          <small>Ambiguous data stays locked. V2 does not yet support every chart structure.</small>
+        </details>
         <label>Scientific annotations
           <select id="annotation-mode">
             <option value="preserve">Preserve annotations</option>

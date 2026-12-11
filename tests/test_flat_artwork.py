@@ -206,3 +206,22 @@ def test_page_text_overflow_warning_keeps_text_but_not_arbitrary_clips(
     assert texts[0][0].get("font-size") == "5.6"
     assert not tree.xpath('//*[@clip-path] | //*[local-name()="g"]')
     assert any("outside the panel" in c.get("warning", "") for c in report["changes"])
+
+
+def test_explicit_retain_all_text_clips_is_a_separate_policy(tmp_path, monkeypatch):
+    source, target = tmp_path / "source.svg", tmp_path / "out.svg"
+    source.write_text(
+        f'<svg xmlns="{SVG}"><defs><clipPath id="data_clip"><rect width="10" height="10"/>'
+        f'</clipPath></defs><g clip-path="url(#data_clip)"><text id="t" font-size="8">'
+        'log<tspan font-size="5.6">2</tspan>FC</text></g></svg>'
+    )
+    monkeypatch.setattr(flat.subprocess, "run", lambda *a, **kw: SimpleNamespace(stdout="t,8,2,8,4"))
+    report = flat.flatten_artwork(
+        source, target, "inkscape", {}, warn_page_text_clip=False, retain_all_text_clips=True
+    )
+    tree = etree.parse(str(target))
+    texts = tree.xpath('//*[local-name()="text"]')
+    assert len(texts) == 1
+    assert "".join(texts[0].itertext()) == "log2FC"
+    assert texts[0][0].get("font-size") == "5.6"
+    assert any("clip boundary" in c.get("warning", "") for c in report["changes"])

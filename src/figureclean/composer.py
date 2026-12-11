@@ -184,7 +184,13 @@ class FigureComposer:
             FontResolutionConfig(**panel.get("font_resolution", {}))
             StrokeConfig(**panel["stroke_config"])
             if panel["layout_config"]:
-                LayoutConfig(**panel["layout_config"])
+                layout = dict(panel["layout_config"])
+                if layout.pop("engine", "legacy") not in ("legacy", "v2"):
+                    raise ValueError("Unknown layout engine")
+                v2 = layout.pop("v2", {})
+                if not isinstance(v2, dict):
+                    raise ValueError("V2 options must be an object")
+                LayoutConfig(**layout)
         if len(ids) != len(set(ids)):
             raise ValueError("Duplicate panel IDs")
         for shape in p["shapes"]:
@@ -317,6 +323,11 @@ class FigureComposer:
             list(dict.fromkeys([*runtime.fonts, *scene.get("font_files", [])])),
             audit_cache=self.workspace / "cache",
         )
+        layout_options = dict(panel["layout_config"])
+        layout_engine = layout_options.pop("engine", "legacy")
+        v2_options = layout_options.pop("v2", {})
+        if layout_engine not in ("legacy", "v2"):
+            raise ValueError("Unknown layout engine")
         settings = {
             k: panel[k] for k in ("width_pt", "mode", "typography_config", "stroke_config", "layout_config")
         }
@@ -329,6 +340,7 @@ class FigureComposer:
             + Path(__file__).read_bytes()
             + Path(__file__).with_name("layout.py").read_bytes()
             + Path(__file__).with_name("layout_solver.py").read_bytes()
+            + b"".join(p.read_bytes() for p in sorted(Path(__file__).with_name("layout_v2").rglob("*.py")))
             + Path(__file__).with_name("scaling.py").read_bytes()
             + Path(__file__).with_name("text").joinpath("spacing.py").read_bytes()
             + Path(__file__).with_name("annotations.py").read_bytes()
@@ -347,7 +359,9 @@ class FigureComposer:
         typography = panel["typography_config"] if scientific else {}
         stroke = panel["stroke_config"] if scientific else {}
         reference_width = (
-            (panel.get("formatting_width_pt") or panel["width_pt"]) if scientific else panel["width_pt"]
+            (panel.get("formatting_width_pt") or panel["width_pt"])
+            if scientific and layout_engine == "legacy"
+            else panel["width_pt"]
         )
         audit = StageAudit(folder / "stage-audit.json")
         previous_audit = base / "stage-audit.json"
@@ -375,16 +389,28 @@ class FigureComposer:
             if text["id"] in replaced:
                 text["intentional_change"] = True
         atomic_bytes(folder / "typography.json", json.dumps(result).encode())
-        if scientific and panel["layout_config"] and panel["layout_config"].get("mode") != "fixed":
-            audit.run(
-                "layout_optimizer",
-                optimize_scene,
-                target,
-                scene,
-                result,
-                single_data,
-                LayoutConfig(**({"unrecognized_layout": "preserve"} | panel["layout_config"])),
+        if scientific and layout_options and layout_options.get("mode") != "fixed":
+            configuration = LayoutConfig(
+                **({"unrecognized_layout": "preserve", "allow_size_expansion": False} | layout_options)
             )
+            if layout_engine == "v2":
+                from .layout_v2.engine import optimize
+
+                audit.run(
+                    "layout_optimizer",
+                    optimize,
+                    target,
+                    scene,
+                    result,
+                    single_data,
+                    configuration,
+                    runtime,
+                    v2_options,
+                )
+            else:
+                audit.run(
+                    "layout_optimizer", optimize_scene, target, scene, result, single_data, configuration
+                )
         if result.get("warnings"):
             result["warnings"] = list(dict.fromkeys(result["warnings"]))
         result["quality_status"] = "PASS_WITH_WARNINGS" if result.get("warnings") else "PASS"
@@ -497,7 +523,12 @@ class FigureComposer:
         svg = folder / "figure.svg"
         svg.write_bytes(etree.tostring(root, xml_declaration=True, encoding="utf-8"))
         candidate = folder / "figure.ai"
-        runtime.cleanup_options["warn_page_text_clip"] = True
+        # V2 prioritizes complete editable text: a clipping boundary may not
+        # delete characters from the native file.  Released clips are reported
+        # as warnings; the legacy path keeps its stricter failure behavior.
+        v2_panels = any(p["layout_config"].get("engine") == "v2" for p in self.project["panels"])
+        runtime.cleanup_options["warn_page_text_clip"] = not v2_panels
+        runtime.cleanup_options["retain_all_text_clips"] = v2_panels
         runtime.write(svg, candidate)
         checks = native_check(candidate, expected)
         with pymupdf.open(candidate) as doc:
@@ -519,7 +550,29 @@ class FigureComposer:
             f"Panel bounds overlap: {entry['first']} / {entry['second']}. Review placement after size changes; export retained all objects."
             for entry in overlaps
         )
+        layout_statuses = [p["result"].get("layout_status", "UNVERIFIED") for p in reports]
+        final_conflicts = combined["layout"].get("new_text_overlaps", [])
+        final_overflow = combined["layout"].get("artboard_overflow", [])
+        layout_status = (
+            "LAYOUT_PASS"
+            if layout_statuses and all(s == "LAYOUT_PASS" for s in layout_statuses)
+            else "LAYOUT_PARTIAL"
+        )
+        if any(s == "LAYOUT_FALLBACK" for s in layout_statuses):
+            layout_status = "LAYOUT_FALLBACK"
+        if final_conflicts or final_overflow:
+            layout_status = "LAYOUT_PARTIAL" if layout_status != "LAYOUT_FALLBACK" else layout_status
+            warnings.append(
+                "Independent exported-glyph validation found remaining layout conflicts or overflow"
+            )
         report = dict(
+            export_status="EXPORT_PASS",
+            layout_status=layout_status,
+            final_layout_validation=dict(
+                new_text_overlaps=final_conflicts,
+                artboard_overflow=final_overflow,
+                measurement="exported glyph positions and full-font outlines",
+            ),
             quality_status="PASS_WITH_WARNINGS" if warnings else "PASS",
             warnings=warnings,
             panel_overlaps=overlaps,

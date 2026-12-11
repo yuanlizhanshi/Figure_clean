@@ -413,7 +413,7 @@ def normalize_scene(source, scene, output, scale_config, typography, stroke, cat
     root = etree.parse(str(source)).getroot()
     w, h = scene["page_size"]
     scale, offset, size = scale_config.geometry(bounds or (0, 0, w, h))
-    audit, old_boxes, new_boxes = [], [], []
+    audit, old_boxes, new_boxes, source_boxes = [], [], [], []
     for record in scene["texts"]:
         node = root.xpath("//*[@id=$id]", id=record["id"])[0]
         original = copy.deepcopy(node)
@@ -548,6 +548,13 @@ def normalize_scene(source, scene, output, scale_config, typography, stroke, cat
             [v * scale + off for v, off in zip(transform_point(p, new_origin, direction), offset)]
             for p in local_origins
         ]
+        source_bbox = [
+            min(g["bbox"][0] for g in glyphs),
+            min(g["bbox"][1] for g in glyphs),
+            max(g["bbox"][2] for g in glyphs),
+            max(g["bbox"][3] for g in glyphs),
+        ]
+        source_boxes.append([v * scale + offset[i % 2] for i, v in enumerate(source_bbox)])
         audit.append(
             dict(
                 id=record["id"],
@@ -578,6 +585,7 @@ def normalize_scene(source, scene, output, scale_config, typography, stroke, cat
                     if b[2] > b[0] and b[3] > b[1]
                 ],
                 reference_bbox_pt=old_boxes[-1],
+                source_bbox_pt=source_boxes[-1],
                 fonts=new_faces,
                 sizes_pt=[number(properties(s)["font-size"]) / PX * scale for s in node],
                 expected_origins_pt=expected,
@@ -633,6 +641,11 @@ def normalize_scene(source, scene, output, scale_config, typography, stroke, cat
     root.set("viewBox", f"0 0 {size[0] * PX:.15g} {size[1] * PX:.15g}")
     etree.ElementTree(root).write(str(output), encoding="utf-8", xml_declaration=True)
     old, new = overlap_pairs(old_boxes), overlap_pairs(new_boxes)
+    # Scenario A for export acceptance is the source glyph footprint under the
+    # target scaling, not the typography stage's own prediction.  Otherwise
+    # full-font outlines can report an overlap as new even when the source
+    # already had it.
+    source_overlaps = overlap_pairs(source_boxes)
     return dict(
         scale=scale,
         offset_pt=offset,
@@ -649,7 +662,7 @@ def normalize_scene(source, scene, output, scale_config, typography, stroke, cat
         layout=dict(
             mode="strict_anchor",
             bounds_source="full-font glyph outlines",
-            original_text_overlaps=sorted(old),
+            original_text_overlaps=sorted(source_overlaps),
             new_text_graphic_intersections=graphic_overlap_warnings(
                 scene, old_boxes, new_boxes, scale, offset
             ),
@@ -851,7 +864,11 @@ def validate_export(page, result, catalog):
     actual_boxes = [union(boxes[i]) for i in range(len(result["texts"]))]
     for t, box in zip(result["texts"], actual_boxes):
         t["actual_bbox_pt"] = box
-    original_pairs = set(map(tuple, result["layout"]["original_text_overlaps"]))
+    source_boxes = [t.get("source_bbox_pt") for t in result["texts"]]
+    if all(source_boxes):
+        original_pairs = overlap_pairs(source_boxes)
+    else:
+        original_pairs = set(map(tuple, result["layout"]["original_text_overlaps"]))
     result["layout"]["new_text_overlaps"] = sorted(overlap_pairs(actual_boxes) - original_pairs)
     result["layout"]["bounds_source"] = (
         "exported glyph origins and full-font outlines (kerning/ligatures disabled)"

@@ -545,6 +545,7 @@ async function renderScene() {
   }
   if (token !== renderGeneration) return;
   addAnnotationHandles(panels);
+  addSemanticBounds(panels);
   const objects = canvas
     .getObjects()
     .filter((o) => !o.annotationId && selection.includes(o.panelId));
@@ -588,7 +589,7 @@ function updateProperties() {
     $("font").value = p.typography_config.font_family || "";
     $("font-mode").value = p.typography_config.mode || "preserve";
     $("font-size").value = p.typography_config.target_font_size_pt || 8;
-    const scale = p.width_pt / (p.formatting_width_pt || p.width_pt);
+    const scale = p.layout_config?.engine === "v2" ? 1 : p.width_pt / (p.formatting_width_pt || p.width_pt);
     $("font-size").value = (p.typography_config.target_font_size_pt || 8) * scale;
     $("font-min").value = p.typography_config.min_font_size_pt ? p.typography_config.min_font_size_pt * scale : "";
     $("font-max").value = p.typography_config.max_font_size_pt ? p.typography_config.max_font_size_pt * scale : "";
@@ -597,6 +598,8 @@ function updateProperties() {
     $("apply-color").checked = !!p.typography_config.text_color;
     $("color").value = p.typography_config.text_color || "#000000";
     $("optimize").checked = p.layout_config?.mode !== "fixed";
+    $("layout-engine").value = p.layout_config?.engine || "legacy";
+    updateSemanticInspector(p);
     $("annotation-mode").value = p.layout_config?.annotations?.mode || (p.mode === "scientific" ? "preserve" : "smart");
     const previous = $("annotation-id").value;
     $("annotation-id").replaceChildren(new Option("Select annotation", ""));
@@ -1075,6 +1078,8 @@ async function apply(all = false) {
     p.layout_config = {
       ...(p.layout_config || {}),
       mode: $("optimize").checked ? "flexible_height" : "fixed",
+      engine: $("layout-engine").value,
+      allow_size_expansion: false,
       preserve_data_aspect_ratio: "always",
       annotations: { ...(p.layout_config?.annotations || {}), mode: $("annotation-mode").value },
     };
@@ -1614,4 +1619,58 @@ async function saveAnnotationDrag(o) {
   p.layout_config.annotations.positions ||= {};
   p.layout_config.annotations.positions[r.id]=local.map((v,i)=>(text.expected_origins_pt[0][i]+v-r.data_offset[i])/r.data_scale);
   commit(); await recompute(p.id);
+}
+
+
+function updateSemanticInspector(p) {
+  const report = metadata[p.id]?.layout_v2;
+  $("semantic-status").textContent = report?.layout_status || "Apply V2 to inspect structure.";
+  const selectedId = $("semantic-id").value;
+  $("semantic-id").replaceChildren(new Option("Select object", ""));
+  $("semantic-parent").replaceChildren(new Option("Unknown / 未确定", "unknown"));
+  for (const node of Object.values(report?.semantic_graph?.nodes || {})) {
+    if (node.source_ids?.length) $("semantic-id").add(new Option(`${node.locked ? "🔒 " : ""}${node.id} · ${node.role}`, node.id));
+    if (["Plot", "InsetPlot"].includes(node.role)) $("semantic-parent").add(new Option(node.id, node.id));
+  }
+  $("semantic-id").value = selectedId;
+}
+function semanticSelection() {
+  const p = chosen().find(p => p.source_id);
+  const node = metadata[p?.id]?.layout_v2?.semantic_graph?.nodes?.[$("semantic-id").value];
+  if (!p || !node) throw Error("Select a prepared V2 object first");
+  if (p.locked) throw Error("Unlock the PDF panel first");
+  return {p, node};
+}
+$("semantic-id").onchange = safe(async () => {
+  const {node} = semanticSelection();
+  $("semantic-parent").value = node.parent || "unknown";
+  $("semantic-evidence").textContent = `${node.role} · confidence ${node.confidence} · ${node.evidence.join("; ")}`;
+  await render();
+});
+$("semantic-lock").onclick = safe(async () => {
+  const {p, node} = semanticSelection();
+  p.layout_config.v2 ||= {}; p.layout_config.v2.overrides ||= {};
+  p.layout_config.v2.overrides[node.id] = {...p.layout_config.v2.overrides[node.id], locked: !node.locked};
+  commit(); await recompute(p.id);
+});
+$("semantic-assign").onclick = safe(async () => {
+  const {p, node} = semanticSelection();
+  p.layout_config.v2 ||= {}; p.layout_config.v2.overrides ||= {};
+  p.layout_config.v2.overrides[node.id] = {...p.layout_config.v2.overrides[node.id], parent: $("semantic-parent").value};
+  commit(); await recompute(p.id);
+});
+$("semantic-bounds").onchange = safe(render);
+function addSemanticBounds(panels) {
+  if (!$("semantic-bounds").checked) return;
+  for (const p of panels) {
+    if (!selected.includes(p.id)) continue;
+    const meta = metadata[p.id], nodes = meta?.layout_v2?.semantic_graph?.nodes;
+    if (!nodes) continue;
+    const ratio = p.width_pt / meta.final_size_pt[0], a = p.rotation_deg * Math.PI / 180;
+    for (const n of Object.values(nodes)) {
+      if (!n.source_ids?.length || n.bounds?.length !== 4) continue;
+      const [x,y,x1,y1] = n.bounds;
+      canvas.add(new fabric.Rect({left:p.x_pt+ratio*(x*Math.cos(a)-y*Math.sin(a)),top:p.y_pt+ratio*(x*Math.sin(a)+y*Math.cos(a)),width:(x1-x)*ratio,height:(y1-y)*ratio,angle:p.rotation_deg,fill:"transparent",stroke:n.parent==="unknown"?"#bc7135":"#008477",strokeWidth:n.id===$("semantic-id").value?1:.3,selectable:false,evented:false}));
+    }
+  }
 }

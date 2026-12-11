@@ -134,15 +134,20 @@ def _match_path_geometry(graphic, drawings):
     return matches[0] if len(matches) == 1 else None
 
 
-def build_annotation_graph(scene, reference, final, pdf_bytes, config=None):
-    """Associate short open paths by unique text-side endpoint evidence only."""
+def build_annotation_graph(scene, reference, final, pdf_bytes, config=None, panels=None):
+    """Associate short open paths by unique text-side endpoint evidence only.
+
+    ``panels`` may carry already recovered V2 regions (original PDF bounds);
+    otherwise the conservative legacy detector is consulted.
+    """
     config = config or AnnotationConfig()
     scale = final["scale"]
     off = final["offset_pt"]
-    try:
-        panels = detect_panels(pdf_bytes, LayoutConfig(panels=config.panels))
-    except ValueError:
-        panels = []
+    if panels is None:
+        try:
+            panels = detect_panels(pdf_bytes, LayoutConfig(panels=config.panels))
+        except ValueError:
+            panels = []
     a = {t["id"]: t for t in reference["texts"]}
     source = {t["id"]: t for t in scene["texts"]}
     records = []
@@ -394,10 +399,10 @@ def protected_marker_shapes(pdf_bytes, graph, explicit=()):
     return shapes, evidence
 
 
-def apply_annotation_layout(svg, scene, reference, result, pdf_bytes, config=None):
+def apply_annotation_layout(svg, scene, reference, result, pdf_bytes, config=None, panels=None):
     """Commit rich text and leader edits together after all associations validate."""
     config = config or AnnotationConfig()
-    graph = build_annotation_graph(scene, reference, result, pdf_bytes, config)
+    graph = build_annotation_graph(scene, reference, result, pdf_bytes, config, panels=panels)
     unknown = (set(config.locked) | set(config.targets) | set(config.positions)) - {r["id"] for r in graph}
     if unknown:
         raise ValueError("Unknown annotation text identifiers: " + ", ".join(sorted(unknown)))
@@ -407,6 +412,16 @@ def apply_annotation_layout(svg, scene, reference, result, pdf_bytes, config=Non
         ds = p["data_scale"]
         off = [p["data_bounds"][i] - p["original_data_bounds"][i] * ds for i in (0, 1)]
         density, warnings = raster_density(pdf_bytes, result["final_size_pt"], ds, off)
+    elif placed and config.componentwise:
+        from .layout_v2.geometry import TransformedDensity
+
+        source_density, warnings = raster_density(pdf_bytes, scene["page_size"], 1, (0, 0))
+        density = {}
+        if source_density is not None:
+            for p in placed:
+                ds = p["data_scale"]
+                off = [p["data_bounds"][i] - p["original_data_bounds"][i] * ds for i in (0, 1)]
+                density[p["id"]] = TransformedDensity(source_density, ds, off, p["original_data_bounds"])
     elif placed:
         density = None
         warnings = ["Multi-panel raster density deferred; no rectangle substituted"]
@@ -430,9 +445,11 @@ def apply_annotation_layout(svg, scene, reference, result, pdf_bytes, config=Non
             r["locked"] = True
             manual_moves[r["id"]] = delta
     protected, marker_evidence = protected_marker_shapes(pdf_bytes, graph, config.protected_markers)
-    for shape, evidence in getattr(density, "protected_ink", []):
-        protected.append(shape)
-        marker_evidence.append(evidence)
+    maps = list(density.values()) if isinstance(density, dict) else [density]
+    for density_map in maps:
+        for shape, evidence in getattr(density_map, "protected_ink", []):
+            protected.append(shape)
+            marker_evidence.append(evidence)
     report = optimize_annotations(graph, density=density, protected=protected, config=config)
     movable = {r["id"] for r in graph if not r["locked"] and r["target"] is not None}
     retry = any(

@@ -38,7 +38,7 @@ def isolated_command(root, arguments):
         f"{limits['memory_mb']}m",
         "--memory-swap",
         f"{limits['memory_mb']}m",
-        "--cpus=2",
+        f"--cpus={limits.get('cpu_cores', 2)}",
         "--ulimit",
         f"cpu={limits['cpu_seconds']}:{limits['cpu_seconds']}",
         "--ulimit",

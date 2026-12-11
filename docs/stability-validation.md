@@ -49,9 +49,19 @@ and [PROOF patch notes](../patches/proof/README.md). No new AI writer or Adobe r
 
 Composer conversion runs in Linux/WSL child processes. Configure limits with:
 
+The default is one conversion at a time; additional jobs wait in the queue.
+Each worker uses at most two CPU cores by default. Its process-group memory
+budget and the Docker backend memory budget are enforced separately, not as
+one combined machine-wide limit. Explicitly increasing concurrency increases
+the possible total resource usage. Changes take effect on the next server start.
+
+默认同时只运行一个转换，其余任务排队；每个 Worker 默认最多使用两个 CPU 核。
+进程组与 Docker 后端的内存预算分别执行，不是整机统一上限。
+显式提高并发会增加总资源需求；配置变更在下次启动服务器时生效。
+
 ```bash
 export FIGURECLEAN_WORKER_LIMITS='{"timeout_seconds":600,"cpu_seconds":600,"memory_mb":8192,"output_mb":1024,"isolate_network":true}'
-export FIGURECLEAN_WORKERS=2
+export FIGURECLEAN_WORKERS=1
 export FIGURECLEAN_MAX_PENDING_JOBS=32
 export FIGURECLEAN_CACHE_MB=2048
 export FIGURECLEAN_CACHE_TTL_HOURS=24

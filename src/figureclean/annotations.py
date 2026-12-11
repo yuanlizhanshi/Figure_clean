@@ -21,6 +21,7 @@ from shapely.strtree import STRtree
 @dataclass
 class AnnotationConfig:
     mode: str = "smart"
+    componentwise: bool = False
     locked: list = field(default_factory=list)
     panels: list = field(default_factory=list)
     protected_markers: list = field(default_factory=list)
@@ -178,6 +179,17 @@ def optimize_annotations(
     limited to this finite candidate set, never a continuous infeasibility claim.
     """
     config = config or AnnotationConfig()
+    if config.componentwise:
+        from .layout_v2.annotation import optimize
+
+        return optimize(
+            records,
+            density=density,
+            protected=protected,
+            structural=structural,
+            config=config,
+            reference_aware=reference_aware,
+        )
     started = time.monotonic()
     records = copy.deepcopy(records)
     if len({r["id"] for r in records}) != len(records):
@@ -250,6 +262,7 @@ def optimize_annotations(
         h = max(1, shape.bounds[3] - shape.bounds[1])
         shifts = [(0.0, 0.0)]
         if r["id"] in active:
+            shifts += list(r.get("candidate_shifts", []))[:8]
             shifts += [
                 (math.cos(k * math.pi / 4) * m * h, math.sin(k * math.pi / 4) * m * h)
                 for m in config.distance_multipliers

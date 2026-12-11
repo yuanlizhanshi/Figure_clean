@@ -32,7 +32,8 @@ projects = {}
 jobs = {}
 cancellations = {}
 futures = {}
-executor = ThreadPoolExecutor(max_workers=int(os.environ.get("FIGURECLEAN_WORKERS", "2")))
+# Queue conversions by default: each worker also launches external backends.
+executor = ThreadPoolExecutor(max_workers=int(os.environ.get("FIGURECLEAN_WORKERS", "1")))
 lock = threading.Lock()
 logger = logging.getLogger(__name__)
 

@@ -132,7 +132,7 @@ def resolve_atomic_knockout(node):
     return True
 
 
-def flatten_artwork(source, target, inkscape, env, *, warn_page_text_clip=False):
+def flatten_artwork(source, target, inkscape, env, *, warn_page_text_clip=False, retain_all_text_clips=False):
     """Produce ungrouped artwork or fail without changing the source file."""
     root = etree.parse(str(source)).getroot()
     changes = fold_image_masks(root)
@@ -284,32 +284,49 @@ def flatten_artwork(source, target, inkscape, env, *, warn_page_text_clip=False)
                 f"{{{SVG}}}rect", x=str(b[0]), y=str(b[1]), width=str(b[2] - b[0]), height=str(b[3] - b[1])
             )
             probe = geometry(rect)
+            probe_area = max(abs(probe.area), 1e-9)
             for clip in active:
                 outside = boolean(probe, clip, pathops.PathOp.DIFFERENCE)
-                if abs(outside.area) > 1e-4:
-                    refs = [
-                        properties(parent).get("clip-path", "none")
-                        for parent in [node, *node.iterancestors()]
-                        if properties(parent).get("clip-path", "none") != "none"
-                    ]
-                    if (
-                        warn_page_text_clip
-                        and refs
-                        and all(re.fullmatch(r"url\(#panel\d+_viewport\)", ref) for ref in refs)
-                    ):
-                        changes.append(
-                            dict(
-                                kind="page_text_clip_released_with_warning",
-                                id=node.get("id"),
-                                warning=f"{node.get('id')}: text crosses its panel boundary. "
-                                "Retained the complete editable text and released page clipping; "
-                                "previously hidden text may be visible outside the panel. Review placement.",
-                            )
+                outside_area = abs(outside.area)
+                # A clip that removes only a rounding-level sliver of the text
+                # box is not hiding glyph content.  Larger excursions are a
+                # policy decision: the V2 path retains complete editable text
+                # and records the released clip as a warning instead of failing
+                # the whole export or deleting characters.
+                if outside_area <= max(1e-4, 0.002 * probe_area):
+                    changes.append(
+                        dict(
+                            kind="text_clip_rounding_released",
+                            id=node.get("id"),
+                            outside_area_pt2=outside_area,
                         )
-                        break
-                    raise ValueError(
-                        f"Partially clipped editable text cannot be released safely: {node.get('id')}"
                     )
+                    continue
+                refs = [
+                    properties(parent).get("clip-path", "none")
+                    for parent in [node, *node.iterancestors()]
+                    if properties(parent).get("clip-path", "none") != "none"
+                ]
+                viewport_only = refs and all(
+                    re.fullmatch(r"url\(#panel\d+_viewport\)", ref) for ref in refs
+                )
+                if retain_all_text_clips or (warn_page_text_clip and viewport_only):
+                    changes.append(
+                        dict(
+                            kind="text_clip_released_with_warning",
+                            id=node.get("id"),
+                            outside_area_pt2=outside_area,
+                            warning=f"{node.get('id')}: text crosses a clip boundary "
+                            f"({outside_area:.4g} pt² of {probe_area:.4g} pt²) and lies outside the panel. "
+                            "Retained the complete editable text and released clipping; previously hidden "
+                            "text may be visible. Review placement.",
+                        )
+                    )
+                    break
+                raise ValueError(
+                    f"Partially clipped editable text cannot be released safely: {node.get('id')} "
+                    f"({outside_area:.4g} pt² of {probe_area:.4g} pt²)"
+                )
             output.append(clone)
             return
         if tag == "image":

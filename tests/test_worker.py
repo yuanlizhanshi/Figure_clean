@@ -91,3 +91,24 @@ def test_worker_network_namespace_blocks_external_connections():
     result = subprocess.run(command, capture_output=True, text=True, timeout=10)
     assert result.returncode != 0
     assert "Network is unreachable" in result.stderr
+
+
+def test_cpu_core_budget_rejects_zero_and_boolean():
+    for value in (0, -1, True, 1.5):
+        with pytest.raises(ValueError):
+            worker.WorkerLimits(cpu_cores=value)
+
+
+def test_process_group_memory_is_measured():
+    import os
+
+    assert worker.process_group_rss(os.getpgrp()) > 0
+    assert worker.process_group_rss(2147483647) == 0
+
+
+def test_aggregate_memory_overrun_terminates_worker(monkeypatch, tmp_path):
+    substitute_child(monkeypatch, "import time; time.sleep(60)")
+    monkeypatch.setattr(worker, "process_group_rss", lambda group: 65 * 1024**2)
+    with pytest.raises(worker.WorkerFailure, match="aggregate memory budget"):
+        worker.run_operation(tmp_path, {}, "preview", limits=worker.WorkerLimits(memory_mb=64))
+    assert not list(tmp_path.glob("worker-*/"))
