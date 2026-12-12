@@ -195,3 +195,15 @@ def test_annotation_leader_edits_are_the_only_allowed_payload_change():
     assert not panel_compliance(dict(base), panel, "v2")["scientific_integrity"]["passed"]
     base["annotation_layout"] = dict(moves={})
     assert panel_compliance(base, panel, "v2")["scientific_integrity"]["passed"]
+
+
+def test_minimum_equal_to_preferred_names_the_configured_floor(tmp_path):
+    svg = tmp_path / "scene.svg"
+    svg.write_text(make_svg((0, 10)))
+    result, graph, bounds = make_state((0, 10))
+    result["configs"]["typography"]["min_tick_font_size_pt"] = 6.0
+    report = reduce_tick_fonts(svg, result, graph, measure, None, bounds)
+    assert report["groups"][0]["status"] == "at_minimum"
+    warning = report["warnings"][0]
+    assert "configured minimum is 6.00 pt" in warning
+    assert "no lower bound" not in warning

@@ -187,13 +187,19 @@ def reduce_tick_fonts(
                 continue
             if minimum is None or lower >= preferred - 1e-6:
                 required = _estimate_required(initial_pairs, group_bounds, axis, preferred)
+                if minimum is None:
+                    detail = "no lower bound is configured; keeping the preferred size"
+                else:
+                    detail = (
+                        f"the configured minimum is {lower:.2f} pt; keeping that minimum and "
+                        "continuing export"
+                    )
                 record.update(
                     status="at_minimum",
                     required_pt=required,
                     warning=(
                         f"{axis.upper()}-axis tick labels overlap at {preferred:.2f} pt in {parent}; "
-                        f"approximately {required:.2f} pt would be required and no lower bound is "
-                        "configured. Keeping the preferred size."
+                        f"approximately {required:.2f} pt would be required; {detail}."
                     ),
                 )
                 report["warnings"].append(record["warning"])

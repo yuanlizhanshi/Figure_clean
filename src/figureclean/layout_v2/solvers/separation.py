@@ -1,7 +1,10 @@
 """L1 minimum-displacement separation with preserved source ordering."""
 
+import warnings
+
 import numpy as np
 from scipy.optimize import linprog
+from scipy.optimize import OptimizeWarning
 
 
 def solve(nodes, reference, page, *, max_shift, gap=0.1, direction="minimum"):
@@ -58,16 +61,19 @@ def solve(nodes, reference, page, *, max_shift, gap=0.1, direction="minimum"):
             rows.append(row)
             rhs.append(nodes[right].bounds[axis] - nodes[left].bounds[axis + 2] - gap)
     objective = np.r_[np.zeros(2 * n), np.ones(2 * n)]
-    solution = linprog(
-        objective,
-        A_ub=np.array(rows),
-        b_ub=rhs,
-        bounds=bounds + [(0, None)] * (2 * n),
-        method="highs",
-        # The bounded worker is intentionally limited to two cores; keep the
-        # numerical solver single-threaded instead of saturating its CPU limit.
-        options={"threads": 1},
-    )
+    # The bounded worker is intentionally limited to two cores; keep the
+    # numerical solver single-threaded instead of saturating its CPU limit.
+    # SciPy forwards this HiGHS option verbatim and warns once per call.
+    with warnings.catch_warnings():
+        warnings.simplefilter("ignore", OptimizeWarning)
+        solution = linprog(
+            objective,
+            A_ub=np.array(rows),
+            b_ub=rhs,
+            bounds=bounds + [(0, None)] * (2 * n),
+            method="highs",
+            options={"threads": 1},
+        )
     if not solution.success:
         return None
     return {ident: solution.x[2 * i : 2 * i + 2].tolist() for i, ident in enumerate(ids)}

@@ -8,6 +8,7 @@ from dataclasses import dataclass, field
 import copy
 import math
 import time
+import warnings
 
 import numpy as np
 from scipy.optimize import Bounds, LinearConstraint, milp
@@ -388,13 +389,15 @@ def optimize_annotations(
         remaining = config.time_limit - (time.monotonic() - started)
         if remaining <= 0:
             break
-        res = milp(
-            objective,
-            integrality=np.ones(total),
-            bounds=Bounds(np.zeros(total), np.ones(total)),
-            constraints=constraints,
-            options={"time_limit": remaining, "mip_rel_gap": 0.0, "threads": 1},
-        )
+        with warnings.catch_warnings():
+            warnings.simplefilter("ignore", RuntimeWarning)
+            res = milp(
+                objective,
+                integrality=np.ones(total),
+                bounds=Bounds(np.zeros(total), np.ones(total)),
+                constraints=constraints,
+                options={"time_limit": remaining, "mip_rel_gap": 0.0, "threads": 1},
+            )
         solutions.append(
             dict(
                 status=int(res.status),

@@ -1,8 +1,11 @@
 """Independent plot scales with explicit topology and shared-scale constraints."""
 
 import math
+import warnings
+
 import numpy as np
 from scipy.optimize import linprog
+from scipy.optimize import OptimizeWarning
 
 
 def allocate(plots, page, *, grow_height=False, max_height=None, area_retention=0.35, same_scale=()):
@@ -80,16 +83,18 @@ def allocate(plots, page, *, grow_height=False, max_height=None, area_retention=
     answer = None
     stages = []
     for objective in (preserve, move, height_objective):
-        answer = linprog(
-            objective,
-            A_ub=np.array(inequalities),
-            b_ub=rhs,
-            A_eq=np.array(equalities) if equalities else None,
-            b_eq=eqrhs or None,
-            bounds=bounds,
-            method="highs",
-            options={"threads": 1},
-        )
+        with warnings.catch_warnings():
+            warnings.simplefilter("ignore", OptimizeWarning)
+            answer = linprog(
+                objective,
+                A_ub=np.array(inequalities),
+                b_ub=rhs,
+                A_eq=np.array(equalities) if equalities else None,
+                b_eq=eqrhs or None,
+                bounds=bounds,
+                method="highs",
+                options={"threads": 1},
+            )
         if not answer.success:
             return None
         stages.append(float(answer.fun))
