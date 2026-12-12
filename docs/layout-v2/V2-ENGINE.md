@@ -222,11 +222,14 @@ Overall export success is **83.3 %**, still below the 85 % target because of the
 | 80 mm, proportional (main run) | see below | — | — | — | — |
 | 89 mm, body 6 pt, ticks 6→5 pt | **10/12** | 0 | 10 | 0 | 2 |
 | 89 mm, body 5 pt, ticks 5 pt | **10/12** | 0 | 10 | 0 | 2 |
+| 60 mm, body 4 pt, ticks 4 pt | **10/12** | 0 | 10 | 0 | 2 |
 
 At 89 mm with the authorized tick policy, the previous result (`0/12` export passes, 6 fallbacks) becomes **10/12 exports** with `PASS_WITH_WARNINGS`, zero layout fallbacks, and full scaling/typography/scientific compliance for every exported sample. Layout conflicts fell:
 
 - 6 pt: 2108 → 1826 (−13.4 %); 47 tick groups adjusted or limited.
 - 5 pt: 1645 → 1452 (−11.7 %); 32 tick groups adjusted or limited.
+- 60 mm/4 pt: 2074 → 1848 (−10.9 %); 47 tick groups adjusted or limited. Every exported panel had exactly 60.000 mm width and 4.0 pt body/tick size; conflicts that require ~0.9–1.6 pt remain and are warned against the configured 4 pt floor.
+
 
 The two failures in each run are the known engine-independent writer failures (large flattened SVG and DejaVuSans-Oblique). The tick policy applies 6/5 pt first and reduces uniformly per axis only to the configured minimum; remaining overlaps retain the minimum size and are reported with the approximate required size. Non-tick text is never reduced.
 
