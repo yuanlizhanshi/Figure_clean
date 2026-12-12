@@ -393,7 +393,7 @@ def optimize_annotations(
             integrality=np.ones(total),
             bounds=Bounds(np.zeros(total), np.ones(total)),
             constraints=constraints,
-            options={"time_limit": remaining, "mip_rel_gap": 0.0},
+            options={"time_limit": remaining, "mip_rel_gap": 0.0, "threads": 1},
         )
         solutions.append(
             dict(

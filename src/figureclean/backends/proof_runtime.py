@@ -112,6 +112,31 @@ class NativeRuntime:
             )
         self._preflight = True
 
+    def measure_command(self, args):
+        """Read-only query through the persistent build container.
+
+        The disposable isolated writer is required for untrusted AI output, but
+        spawning one container per `--query-all` measurement makes bounded
+        multi-candidate layout prohibitively slow.  Query-all only reads the
+        mounted scene, so the shared build container is used here.
+        """
+        if self.proof:
+            return [self.proof, *args]
+        mapped = [a.replace(str(self.root), "/project") for a in args]
+        return [
+            "docker",
+            "exec",
+            "-e",
+            "LD_LIBRARY_PATH=/opt/proof-deps/lib:/opt/proof-deps/lib/x86_64-linux-gnu:/work/build/lib",
+            "-e",
+            "FONTCONFIG_FILE=/work/fonts.conf",
+            "-e",
+            "INKSCAPE_DATADIR=/work/PROOF-vector-workspace/share",
+            "figureclean-proof-build",
+            "/work/build/bin/inkscape",
+            *mapped,
+        ]
+
     def command(self, args):
         if self.proof:
             return [self.proof, *args]

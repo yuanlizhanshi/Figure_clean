@@ -1623,8 +1623,13 @@ async function saveAnnotationDrag(o) {
 
 
 function updateSemanticInspector(p) {
-  const report = metadata[p.id]?.layout_v2;
-  $("semantic-status").textContent = report?.layout_status || "Apply V2 to inspect structure.";
+  const meta = metadata[p.id] || {};
+  const report = meta.layout_v2;
+  const residual = (report?.residual_conflicts?.length || 0) + (report?.residual_overflow?.length || 0);
+  $("semantic-status").textContent = report
+    ? `${meta.layout_status || report.layout_status || "UNCHANGED"} · ${meta.quality_status || "UNVERIFIED"}` +
+      (residual ? ` · ${residual} residual conflict(s)` : "")
+    : "Apply V2 to inspect structure.";
   const selectedId = $("semantic-id").value;
   $("semantic-id").replaceChildren(new Option("Select object", ""));
   $("semantic-parent").replaceChildren(new Option("Unknown / 未确定", "unknown"));

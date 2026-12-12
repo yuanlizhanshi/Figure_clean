@@ -17,6 +17,9 @@ def main():
     parser.add_argument("--width-mm", type=float, default=80)
     parser.add_argument("--engine", choices=("legacy", "v2"), default="v2")
     parser.add_argument("--minimum-font", type=float)
+    parser.add_argument("--preferred-tick-font", type=float)
+    parser.add_argument("--min-tick-font", type=float)
+    parser.add_argument("--allow-tick-reduction", action="store_true")
     args = parser.parse_args()
     for name in ("OMP_NUM_THREADS", "OPENBLAS_NUM_THREADS", "MKL_NUM_THREADS", "NUMEXPR_NUM_THREADS"):
         os.environ[name] = "1"
@@ -61,8 +64,17 @@ def main():
                 "allow_size_expansion": False,
                 "engine": args.engine,
             }
+            typography = {"mode": "proportional"}
             if args.minimum_font:
-                panel["typography_config"] = {"mode": "proportional", "min_font_size_pt": args.minimum_font}
+                typography["min_font_size_pt"] = args.minimum_font
+            if args.preferred_tick_font:
+                typography["preferred_tick_font_size_pt"] = args.preferred_tick_font
+            if args.min_tick_font:
+                typography["min_tick_font_size_pt"] = args.min_tick_font
+            if args.allow_tick_reduction:
+                typography["allow_tick_font_reduction"] = True
+            if len(typography) > 1:
+                panel["typography_config"] = typography
             preview = run_operation(
                 workspace,
                 composer.project,
@@ -77,7 +89,12 @@ def main():
             report = json.loads((workspace / (name + ".report.json")).read_text())
             row.update(
                 export_status="EXPORT_PASS",
-                layout_status=report.get("layout_status", "UNVERIFIED"),
+                layout_status=report.get("layout_status", "UNCHANGED"),
+                quality_status=report.get("quality_status", "UNVERIFIED"),
+                scaling_compliance=report.get("scaling_compliance"),
+                typography_compliance=report.get("typography_compliance"),
+                scientific_integrity=report.get("scientific_integrity"),
+                layout_quality=report.get("layout_quality"),
                 report=str(workspace / (name + ".report.json")),
                 warnings=report.get("warnings", []),
             )

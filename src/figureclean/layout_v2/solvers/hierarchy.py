@@ -88,6 +88,7 @@ def allocate(plots, page, *, grow_height=False, max_height=None, area_retention=
             b_eq=eqrhs or None,
             bounds=bounds,
             method="highs",
+            options={"threads": 1},
         )
         if not answer.success:
             return None

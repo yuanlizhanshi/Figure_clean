@@ -396,26 +396,73 @@ class FigureComposer:
             if layout_engine == "v2":
                 from .layout_v2.engine import optimize
 
-                audit.run(
-                    "layout_optimizer",
-                    optimize,
-                    target,
-                    scene,
-                    result,
-                    single_data,
-                    configuration,
-                    runtime,
-                    v2_options,
-                )
+                # Layout refinement is best-effort: never let it discard the
+                # mandated scaling/typography scene or block export.
+                checkpoint = target.read_bytes()
+                staged = copy.deepcopy(result)
+                try:
+                    audit.run(
+                        "layout_optimizer",
+                        optimize,
+                        target,
+                        scene,
+                        result,
+                        single_data,
+                        configuration,
+                        runtime,
+                        v2_options,
+                    )
+                except Exception as exc:
+                    target.write_bytes(checkpoint)
+                    result.clear()
+                    result.update(staged)
+                    result["layout_status"] = "FALLBACK"
+                    result["layout_quality"] = dict(
+                        status="FALLBACK",
+                        committed=False,
+                        error=f"{type(exc).__name__}: {exc}",
+                        warnings=[],
+                    )
+                    result.setdefault("warnings", []).append(
+                        "Layout refinement was unavailable; the requested scaling and typography "
+                        f"were retained and export continued ({type(exc).__name__}: {exc})."
+                    )
             else:
                 audit.run(
                     "layout_optimizer", optimize_scene, target, scene, result, single_data, configuration
                 )
+        result.setdefault("layout_status", "UNCHANGED")
+        reconcile_panel_width(target, result, panel["width_pt"], reference_width)
+        compliance = panel_compliance(result, panel, layout_engine)
+        result.update(compliance)
         if result.get("warnings"):
             result["warnings"] = list(dict.fromkeys(result["warnings"]))
-        result["quality_status"] = "PASS_WITH_WARNINGS" if result.get("warnings") else "PASS"
+        hard_failure = not all(
+            section.get("passed", True)
+            for section in (
+                compliance["scaling_compliance"],
+                compliance["typography_compliance"],
+                compliance["scientific_integrity"],
+            )
+        )
+        if hard_failure:
+            for name, section in (
+                ("Scaling compliance", compliance["scaling_compliance"]),
+                ("Typography compliance", compliance["typography_compliance"]),
+                ("Scientific integrity", compliance["scientific_integrity"]),
+            ):
+                if not section.get("passed", True):
+                    result.setdefault("warnings", []).extend(
+                        f"{name}: {violation}" for violation in section.get("violations", [])
+                    )
+        result["quality_status"] = (
+            "FAILED"
+            if hard_failure
+            else "PASS_WITH_WARNINGS"
+            if result.get("warnings")
+            else "PASS"
+        )
         result["stage_audit"] = audit.report
-        reconcile_panel_width(target, result, panel["width_pt"], reference_width)
         atomic_bytes(report, json.dumps(result).encode())
         seal(folder / "manifest.json", [report, target])
         return target, result
@@ -536,7 +583,12 @@ class FigureComposer:
                 raise ValueError("Export artboard validation failed")
             validate_export(doc[0], combined, catalog)
             if not combined["glyph_validation"]["passed"]:
-                raise ValueError("Native export glyph displacement exceeds 0.05 pt")
+                outliers = combined["glyph_validation"].get("outliers", [])[:5]
+                raise ValueError(
+                    "Native export glyph displacement exceeds 0.05 pt "
+                    f"(maximum {combined['glyph_validation']['maximum_displacement_pt']:.4f} pt; "
+                    f"outliers {outliers})"
+                )
             preview_dpi = min(300, max(1, int(72 * math.sqrt(30_000_000 / (w * h)))))
             doc[0].get_pixmap(dpi=preview_dpi).save(str(folder / "preview.png"))
         warnings = [f"{p['name']}: {warning}" for p in reports for warning in p["result"].get("warnings", [])]
@@ -550,21 +602,57 @@ class FigureComposer:
             f"Panel bounds overlap: {entry['first']} / {entry['second']}. Review placement after size changes; export retained all objects."
             for entry in overlaps
         )
-        layout_statuses = [p["result"].get("layout_status", "UNVERIFIED") for p in reports]
+        def normalized_layout(status):
+            return {
+                "LAYOUT_PASS": "OPTIMIZED",
+                "OPTIMIZED": "OPTIMIZED",
+                "LAYOUT_PARTIAL": "PARTIALLY_OPTIMIZED",
+                "PARTIALLY_OPTIMIZED": "PARTIALLY_OPTIMIZED",
+                "LAYOUT_FALLBACK": "FALLBACK",
+                "FALLBACK": "FALLBACK",
+            }.get(status, "UNCHANGED")
+
+        layout_statuses = [
+            normalized_layout(p["result"].get("layout_status", "UNCHANGED")) for p in reports
+        ]
+        if any(status == "FALLBACK" for status in layout_statuses):
+            layout_status = "FALLBACK"
+        elif any(status == "PARTIALLY_OPTIMIZED" for status in layout_statuses):
+            layout_status = "PARTIALLY_OPTIMIZED"
+        elif any(status == "OPTIMIZED" for status in layout_statuses):
+            layout_status = "OPTIMIZED"
+        else:
+            layout_status = "UNCHANGED"
         final_conflicts = combined["layout"].get("new_text_overlaps", [])
         final_overflow = combined["layout"].get("artboard_overflow", [])
-        layout_status = (
-            "LAYOUT_PASS"
-            if layout_statuses and all(s == "LAYOUT_PASS" for s in layout_statuses)
-            else "LAYOUT_PARTIAL"
-        )
-        if any(s == "LAYOUT_FALLBACK" for s in layout_statuses):
-            layout_status = "LAYOUT_FALLBACK"
-        if final_conflicts or final_overflow:
-            layout_status = "LAYOUT_PARTIAL" if layout_status != "LAYOUT_FALLBACK" else layout_status
+        text_ids = [text["id"] for text in combined["texts"]]
+        for first, second in final_conflicts:
             warnings.append(
-                "Independent exported-glyph validation found remaining layout conflicts or overflow"
+                f"Exported glyph overlap: {text_ids[first]} / {text_ids[second]} "
+                "(full-font outline measurement)."
             )
+        for ident in final_overflow:
+            warnings.append(f"Exported text lies outside the artboard: {ident}.")
+        scaling_ok = all(
+            (p["result"].get("scaling_compliance") or {}).get("passed", True) for p in reports
+        )
+        typography_ok = all(
+            (p["result"].get("typography_compliance") or {}).get("passed", True) for p in reports
+        )
+        scientific_ok = all(
+            (p["result"].get("scientific_integrity") or {}).get("passed", True) for p in reports
+        )
+        warnings = list(dict.fromkeys(warnings))
+        panel_failed = any(p["result"].get("quality_status") == "FAILED" for p in reports)
+        quality_status = (
+            "FAILED"
+            if panel_failed
+            or not combined["glyph_validation"]["passed"]
+            or not (scaling_ok and typography_ok and scientific_ok)
+            else "PASS_WITH_WARNINGS"
+            if warnings
+            else "PASS"
+        )
         report = dict(
             export_status="EXPORT_PASS",
             layout_status=layout_status,
@@ -573,7 +661,40 @@ class FigureComposer:
                 artboard_overflow=final_overflow,
                 measurement="exported glyph positions and full-font outlines",
             ),
-            quality_status="PASS_WITH_WARNINGS" if warnings else "PASS",
+            scaling_compliance=dict(
+                passed=all(
+                    (p["result"].get("scaling_compliance") or {}).get("passed", True)
+                    for p in reports
+                ),
+                panels=[
+                    p["result"].get("scaling_compliance") for p in reports
+                ],
+            ),
+            typography_compliance=dict(
+                passed=all(
+                    (p["result"].get("typography_compliance") or {}).get("passed", True)
+                    for p in reports
+                ),
+                panels=[
+                    p["result"].get("typography_compliance") for p in reports
+                ],
+            ),
+            scientific_integrity=dict(
+                passed=all(
+                    (p["result"].get("scientific_integrity") or {}).get("passed", True)
+                    for p in reports
+                ),
+                panels=[
+                    p["result"].get("scientific_integrity") for p in reports
+                ],
+            ),
+            layout_quality=dict(
+                status=layout_status,
+                panels=[p["result"].get("layout_quality") for p in reports],
+                residual_exported_glyph_conflicts=len(final_conflicts),
+                residual_artboard_overflow=len(final_overflow),
+            ),
+            quality_status=quality_status,
             warnings=warnings,
             panel_overlaps=overlaps,
             native=checks,
@@ -708,6 +829,102 @@ class FigureComposer:
             temporary.replace(png)
             seal(manifest, [png])
         return png, report
+
+
+def panel_compliance(result, panel, engine):
+    """Separate mandatory contractual checks from best-effort layout quality."""
+    mode = panel.get("layout_config", {}).get("mode", "fixed_width")
+    final_width, final_height = result.get("final_size_pt", [0, 0])
+    scaling = dict(
+        passed=abs(final_width - panel["width_pt"]) <= 0.01,
+        requested_pt=[panel["width_pt"], panel["height_pt"]],
+        final_pt=[final_width, final_height],
+        mode=mode,
+        violations=[],
+    )
+    if mode in ("strict_size", "fixed", "adaptive", "fixed_height"):
+        if abs(final_height - panel["height_pt"]) > 0.01:
+            scaling["passed"] = False
+    if not scaling["passed"]:
+        scaling["violations"].append(
+            f"final size {final_width:.4f}×{final_height:.4f} pt does not satisfy "
+            f"requested {panel['width_pt']:.4f}×{panel['height_pt']:.4f} pt ({mode})"
+        )
+
+    typography = panel.get("typography_config", {})
+    texts = result.get("texts", [])
+    non_tick = [
+        (text.get("id"), text.get("final_body_size_pt"))
+        for text in texts
+        if text.get("role") != "tick_label" and text.get("final_body_size_pt")
+    ]
+    tick = [
+        (text.get("id"), text.get("final_body_size_pt"))
+        for text in texts
+        if text.get("role") == "tick_label" and text.get("final_body_size_pt")
+    ]
+    configured_min = typography.get("min_font_size_pt")
+    configured_tick_min = typography.get("min_tick_font_size_pt")
+    preferred_tick = typography.get("preferred_tick_font_size_pt")
+    violations = []
+    if configured_min is not None:
+        violations.extend(
+            f"{ident} body {size:.3f} pt is below the requested minimum {configured_min:g} pt"
+            for ident, size in non_tick
+            if size < configured_min - 0.05
+        )
+    if configured_tick_min is not None and (configured_min is not None or preferred_tick is not None):
+        violations.extend(
+            f"{ident} tick body {size:.3f} pt is below the tick minimum {configured_tick_min:g} pt"
+            for ident, size in tick
+            if size < configured_tick_min - 0.05
+        )
+    if typography.get("mode") == "target" and not (
+        configured_min is not None or preferred_tick is not None
+    ):
+        target = typography.get("target_font_size_pt")
+        if target:
+            violations.extend(
+                f"{ident} body {size:.3f} pt differs from target {target:g} pt"
+                for ident, size in non_tick + tick
+                if abs(size - target) > 0.15
+            )
+    typography_result = dict(
+        passed=not violations,
+        mode=typography.get("mode", "proportional"),
+        body_min_pt=min((size for _, size in non_tick), default=None),
+        tick_min_pt=min((size for _, size in tick), default=None),
+        configured_body_min_pt=configured_min,
+        configured_tick_min_pt=configured_tick_min,
+        preferred_tick_pt=preferred_tick,
+        violations=violations,
+    )
+
+    layout = result.get("layout_v2") or {}
+    validation = layout.get("validation") or {}
+    characters = bool(validation.get("character_inventory_passed", True))
+    graphics = bool(validation.get("graphic_payloads_unchanged", True))
+    if result.get("annotation_layout") is not None:
+        # Leader paths are the only authorized payload edits; anything else is
+        # an unexplained scientific-object change.
+        graphics = graphics or not validation.get("unexplained_graphic_changes")
+    integrity_violations = []
+    if not characters:
+        integrity_violations.append("editable character inventory changed")
+    if not graphics:
+        integrity_violations.append("painted object payload changed without authorization")
+    scientific = dict(
+        passed=not integrity_violations,
+        character_inventory=characters,
+        graphic_payloads=graphics,
+        engine=engine,
+        violations=integrity_violations,
+    )
+    return dict(
+        scaling_compliance=scaling,
+        typography_compliance=typography_result,
+        scientific_integrity=scientific,
+    )
 
 
 def panel_overlap_warnings(panels):

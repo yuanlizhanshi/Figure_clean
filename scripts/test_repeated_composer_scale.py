@@ -1,7 +1,6 @@
 """Check repeated Composer width changes preserve width and font constraints."""
 
 import argparse
-import glob
 import json
 import shutil
 from pathlib import Path
@@ -42,6 +41,9 @@ def main():
         panel["typography_config"] = {
             "mode": "proportional",
             "min_font_size_pt": args.minimum_font,
+            "preferred_tick_font_size_pt": args.minimum_font,
+            "min_tick_font_size_pt": 5.0,
+            "allow_tick_font_reduction": True,
         }
         panel["layout_config"] = {
             "mode": "fixed_width",

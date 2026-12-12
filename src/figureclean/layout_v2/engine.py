@@ -8,6 +8,7 @@ from lxml import etree
 from ..backends.proof_geometry import PX
 from . import VERSION
 from .structure_detection import recover
+from .ticks import reduce_tick_fonts
 from .planner import plan
 from .solvers.separation import solve
 from .validator import measure, check, semantic_check
@@ -59,6 +60,41 @@ def optimize(svg, scene, result, pdf_bytes, config, runtime, options=None):
             raise ValueError(f"Missing independent text bounds: {text['id']}")
         graph.nodes[text["id"]].bounds = before["bounds"][text["id"]]
         graph.nodes[text["id"]].original_bounds = reference[text["id"]]
+    initial_conflicts = excess(reference, {i: before["bounds"][i] for i in text_ids})
+    page = result["final_size_pt"]
+    initial_overflow = [
+        ident
+        for ident in text_ids
+        if ident in before["bounds"]
+        and (
+            before["bounds"][ident][0] < -0.01
+            or before["bounds"][ident][1] < -0.01
+            or before["bounds"][ident][2] > page[0] + 0.01
+            or before["bounds"][ident][3] > page[1] + 0.01
+        )
+    ]
+    # Authorized tick reduction is a formatting step, not a layout gate.  A
+    # failure here leaves the requested typography untouched and is reported.
+    tick_report = None
+    tick_checkpoint = Path(svg).read_bytes()
+    try:
+        tick_report = reduce_tick_fonts(
+            svg, result, graph, measure, runtime, before["bounds"]
+        )
+        if tick_report.get("changed"):
+            before = measure(svg, runtime)
+            for text in result["texts"]:
+                if text["id"] in before["bounds"]:
+                    graph.nodes[text["id"]].bounds = before["bounds"][text["id"]]
+    except Exception as exc:
+        Path(svg).write_bytes(tick_checkpoint)
+        tick_report = dict(
+            changed=False,
+            groups=[],
+            warnings=[f"Tick font adjustment unavailable: {type(exc).__name__}: {exc}"],
+            conflicts_before=0,
+            conflicts_after=0,
+        )
     requested = list(result["final_size_pt"])
     size = list(requested)
     max_shift = float(options.get("max_shift_pt", 18))
@@ -330,22 +366,112 @@ def optimize(svg, scene, result, pdf_bytes, config, runtime, options=None):
             validation["passed"] = False
     semantics = semantic_check(graph, final, size, reference, result)
     committed = any(t["status"] == "committed" for t in transactions)
-    if validation["passed"] and semantics["passed"]:
-        status = "LAYOUT_PASS"
-    elif validation["passed"] or committed:
-        # Layout geometry is acceptable or improved, but an independent
-        # semantic invariant remains unverified/incomplete.
-        status = "LAYOUT_PARTIAL"
+    tick_changed = bool(tick_report and tick_report.get("changed"))
+    committed_any = committed or tick_changed or annotation_report is not None
+    residual_conflicts = validation["conflicts"]
+    residual_overflow = validation["overflow"]
+    pre_existing = validation.get("existing_overlaps") or []
+    graphics_ok = bool(validation["graphic_payloads_unchanged"]) or (
+        annotation_report is not None and not validation.get("unexplained_graphic_changes")
+    )
+    hard_problem = (
+        not validation["character_inventory_passed"]
+        or not graphics_ok
+        or not validation["dimensions_passed"]
+        or bool(validation["missing_measurements"])
+        or bool(validation.get("unexplained_graphic_changes"))
+    )
+    if hard_problem:
+        status = "FALLBACK"
+    elif committed_any and not residual_conflicts and not residual_overflow:
+        status = "OPTIMIZED"
+    elif committed_any:
+        status = "PARTIALLY_OPTIMIZED"
     else:
-        status = "LAYOUT_FALLBACK"
+        status = "UNCHANGED"
     classified = sum(1 for n in graph.nodes.values() if n.metadata.get("kind") == "text" and n.parent != "unknown")
     total_texts = len(text_ids)
     semantic_ratio = classified / total_texts if total_texts else 1.0
+
+    def describe(ident):
+        node = graph.nodes.get(ident)
+        text = texts.get(ident, {})
+        role = node.role if node else "Unknown"
+        parent = node.parent if node else "unknown"
+        size = text.get("final_body_size_pt")
+        return f"{ident} ({role}, {size:.2f} pt, region {parent})" if size else f"{ident} ({role}, region {parent})"
+
+    layout_warnings = list(tick_report.get("warnings") or []) if tick_report else []
+    for conflict in residual_conflicts[:20]:
+        layout_warnings.append(
+            f"Text overlap remains: {describe(conflict['first'])} / "
+            f"{describe(conflict['second'])}; excess area {conflict['excess_area']:.2f} pt²."
+        )
+    if len(residual_conflicts) > 20:
+        layout_warnings.append(
+            f"{len(residual_conflicts) - 20} additional text overlaps remain; see layout_v2.validation.conflicts."
+        )
+    for ident in residual_overflow[:20]:
+        layout_warnings.append(f"Text outside the page: {describe(ident)}.")
+    if len(residual_overflow) > 20:
+        layout_warnings.append(f"{len(residual_overflow) - 20} additional text objects are outside the page.")
+    if pre_existing:
+        layout_warnings.append(
+            f"{len(pre_existing)} pre-existing text overlap(s) are retained from the source layout."
+        )
+    if residual_conflicts or residual_overflow:
+        layout_warnings.append(
+            "Layout refinement could not remove every visual conflict; requested scaling, typography "
+            "and all objects were retained."
+        )
+    unknown_count = sum(
+        1
+        for ident in text_ids
+        if graph.nodes[ident].parent == "unknown"
+    )
+    if unknown_count:
+        layout_warnings.append(
+            f"{unknown_count} text object(s) have no sufficiently evidenced semantic owner and were kept locked."
+        )
+    if hard_problem:
+        layout_warnings.append(
+            "Layout validation reported a hard integrity problem; inspect layout_v2.validation before publishing."
+        )
+    layout_quality = dict(
+        status=status,
+        committed=committed_any,
+        tick_font_reduced=tick_changed,
+        text_transactions=sum(1 for t in transactions if t.get("status") == "committed" and t.get("kind") != "annotation"),
+        annotation_transaction=annotation_report is not None,
+        initial_conflicts=len(initial_conflicts),
+        initial_overflow=len(initial_overflow),
+        residual_conflicts=len(residual_conflicts),
+        residual_overflow=len(residual_overflow),
+        pre_existing_overlaps=len(pre_existing),
+        semantic_unknown_texts=unknown_count,
+        warnings=layout_warnings,
+    )
     report = dict(
         engine=VERSION,
         layout_status=status,
+        layout_quality=layout_quality,
         validation=validation,
         semantics=semantics,
+        initial_conflicts=len(initial_conflicts),
+        initial_overflow=len(initial_overflow),
+        residual_conflicts=residual_conflicts,
+        residual_overflow=residual_overflow,
+        tick_adjustment=(
+            dict(
+                changed=tick_report.get("changed"),
+                groups=tick_report.get("groups"),
+                warnings=tick_report.get("warnings"),
+                conflicts_before=tick_report.get("conflicts_before"),
+                conflicts_after=tick_report.get("conflicts_after"),
+            )
+            if tick_report
+            else None
+        ),
         transactions=transactions,
         transaction_attempts=attempts,
         transaction_rejections=transactions_rejected,
@@ -386,24 +512,16 @@ def optimize(svg, scene, result, pdf_bytes, config, runtime, options=None):
             "C_optimized": "measured SVG after accepted local transactions",
         },
         limitations=[
+            "Layout is a best-effort refinement; scaling, typography and scientific objects are mandatory and retained",
             "Data geometry is transformed only by the global reference scaling; independent plot resizing is not enabled",
-            "Collision repair validates text pairs, page bounds and unchanged painted payloads",
-            "Unknown semantic objects are locked; structure accuracy is reported separately from layout status",
+            "Unknown semantic objects are locked; unresolved visual conflicts are warnings, not export failures",
         ],
     )
     result["layout_v2"] = report
-    # The exporter and worker read the top-level status.  Keeping the V2
-    # verdict only inside layout_v2 silently downgraded every panel.
     result["layout_status"] = status
-    if status != "LAYOUT_PASS":
-        result.setdefault("warnings", []).append(
-            f"{status}: unresolved or unverified layout; see layout_v2 report"
-        )
-    elif semantic_ratio < 0.5:
-        result.setdefault("warnings", []).append(
-            f"Structure recovery classified only {classified}/{total_texts} text objects; "
-            "layout is collision-free but semantic ownership is incomplete"
-        )
+    result["layout_quality"] = layout_quality
+    result["tick_adjustment"] = report["tick_adjustment"]
+    result.setdefault("warnings", []).extend(layout_warnings)
     Path(svg).with_name("semantic_graph.json").write_text(json.dumps(graph.to_dict(), indent=2))
     Path(svg).with_name("layout-v2-report.json").write_text(json.dumps(report, indent=2))
     Path(svg).with_name("typography-only.svg").write_bytes(source)

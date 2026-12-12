@@ -228,7 +228,12 @@ def execute(request):
         return dict(
             size=report["final_size_pt"],
             optimization=report.get("optimization"),
-            layout_status=report.get("layout_status", "UNVERIFIED"),
+            layout_status=report.get("layout_status", "UNCHANGED"),
+            layout_quality=report.get("layout_quality"),
+            scaling_compliance=report.get("scaling_compliance"),
+            typography_compliance=report.get("typography_compliance"),
+            scientific_integrity=report.get("scientific_integrity"),
+            tick_adjustment=report.get("tick_adjustment"),
             layout_v2=report.get("layout_v2"),
             annotation_layout=report.get("annotation_layout"),
             texts=report.get("texts", []),
@@ -240,7 +245,13 @@ def execute(request):
     if request["operation"] == "export":
         report = obj.export_ai(workspace / (name + ".ai"))
         return dict(
-            quality_status=report.get("quality_status", "UNVERIFIED"), warnings=report.get("warnings", [])
+            quality_status=report.get("quality_status", "UNVERIFIED"),
+            layout_status=report.get("layout_status", "UNCHANGED"),
+            layout_quality=report.get("layout_quality"),
+            scaling_compliance=report.get("scaling_compliance"),
+            typography_compliance=report.get("typography_compliance"),
+            scientific_integrity=report.get("scientific_integrity"),
+            warnings=report.get("warnings", []),
         )
     raise ValueError("Unknown worker operation")
 

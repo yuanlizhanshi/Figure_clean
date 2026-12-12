@@ -16,27 +16,14 @@ def load(path):
 def classify(row, export_report, v2_report):
     if row.get("export_status") != "EXPORT_PASS":
         return "export_failure"
-    status = row.get("layout_status")
-    if status == "LAYOUT_PASS":
-        return "pass"
-    if status == "LAYOUT_FALLBACK":
-        return "layout_fallback"
-    if status == "LAYOUT_FAILED":
-        return "layout_failed"
-    if export_report and export_report.get("final_layout_validation", {}).get("new_text_overlaps"):
-        return "exported_glyph_overlap"
-    if export_report and export_report.get("final_layout_validation", {}).get("artboard_overflow"):
-        return "exported_overflow"
-    if not v2_report:
-        return "layout_partial_unknown_report"
-    if v2_report.get("validation", {}).get("conflicts"):
-        return "unresolved_text_conflict"
-    if not v2_report.get("semantics", {}).get("passed"):
-        return "semantic_invariant"
-    semantic = v2_report.get("semantic_completeness", {})
-    if semantic.get("status") != "COMPLETE":
-        return "semantic_unknown"
-    return "unclassified_partial"
+    quality = (export_report or {}).get("quality_status") or row.get("quality_status")
+    if quality == "FAILED":
+        return "contract_failure"
+    if (export_report or {}).get("layout_status") == "FALLBACK" or row.get("layout_status") == "FALLBACK":
+        return "layout_fallback_still_exported"
+    if quality == "PASS" or (not quality and not (export_report or {}).get("warnings")):
+        return "pass_clean"
+    return "pass_with_warnings"
 
 
 def main():
@@ -59,8 +46,16 @@ def main():
                 index=index,
                 input=row["input"],
                 export_status=row.get("export_status"),
-                layout_status=row.get("layout_status"),
+                quality_status=(export_report or {}).get("quality_status") or row.get("quality_status"),
+                layout_status=(export_report or {}).get("layout_status") or row.get("layout_status"),
                 category=classify(row, export_report, v2_report),
+                scaling_compliance=(export_report or {}).get("scaling_compliance") or row.get("scaling_compliance"),
+                typography_compliance=(export_report or {}).get("typography_compliance")
+                or row.get("typography_compliance"),
+                scientific_integrity=(export_report or {}).get("scientific_integrity")
+                or row.get("scientific_integrity"),
+                layout_quality=(export_report or {}).get("layout_quality") or row.get("layout_quality"),
+                tick_adjustment=(v2_report or {}).get("tick_adjustment"),
                 error_type=row.get("error_type"),
                 error=row.get("error"),
                 seconds=row.get("seconds"),
@@ -69,6 +64,8 @@ def main():
                 classified_texts=semantic.get("classified_texts"),
                 total_texts=semantic.get("total_texts"),
                 semantic_status=semantic.get("status"),
+                initial_conflicts=(v2_report or {}).get("layout_quality", {}).get("initial_conflicts"),
+                initial_overflow=(v2_report or {}).get("layout_quality", {}).get("initial_overflow"),
                 conflicts=len(validation.get("conflicts") or []),
                 existing_overlaps=len(validation.get("existing_overlaps") or []),
                 overflow=len(validation.get("overflow") or []),
@@ -83,8 +80,34 @@ def main():
             )
         )
     counts = collections.Counter(item["category"] for item in summary)
-    statuses = collections.Counter((item["export_status"], item["layout_status"]) for item in summary)
+    statuses = collections.Counter(
+        (item["export_status"], item["quality_status"], item["layout_status"]) for item in summary
+    )
     semantic = collections.Counter(item["semantic_status"] for item in summary)
+    def residual_count(quality):
+        if not quality:
+            return 0
+        return sum(
+            (panel.get("residual_conflicts") or 0) + (panel.get("residual_overflow") or 0)
+            for panel in (quality.get("panels") or [])
+            if panel
+        )
+
+    def exported_glyph_count(quality):
+        if not quality:
+            return 0
+        return (quality.get("residual_exported_glyph_conflicts") or 0) + (
+            quality.get("residual_artboard_overflow") or 0
+        )
+
+    residual = sum(residual_count(item["layout_quality"]) for item in summary)
+    exported_residual = sum(exported_glyph_count(item["layout_quality"]) for item in summary)
+    tick_groups = [
+        group
+        for item in summary
+        for group in ((item["tick_adjustment"] or {}).get("groups") or [])
+        if group.get("status") != "unchanged"
+    ]
     classified = sum(item["classified_texts"] or 0 for item in summary)
     total_texts = sum(item["total_texts"] or 0 for item in summary)
     regions = sorted(item["regions"] or 0 for item in summary)
@@ -101,6 +124,14 @@ def main():
     print(f"samples: {len(summary)}")
     print(f"statuses: {dict(statuses)}")
     print(f"categories: {dict(counts)}")
+    initial = sum(
+        ((item.get("initial_conflicts") or 0) + (item.get("initial_overflow") or 0)) for item in summary
+    )
+    print(
+        f"layout conflicts/overflow before→after: {initial}→{residual}; "
+        f"exported-glyph residual pairs: {exported_residual}; "
+        f"tick groups adjusted/limited: {len(tick_groups)}"
+    )
     print(f"semantic: {dict(semantic)}; text classification {classified}/{total_texts} "
           f"({classified / max(1, total_texts):.3f})")
     print(

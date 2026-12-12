@@ -59,7 +59,14 @@ def solve(nodes, reference, page, *, max_shift, gap=0.1, direction="minimum"):
             rhs.append(nodes[right].bounds[axis] - nodes[left].bounds[axis + 2] - gap)
     objective = np.r_[np.zeros(2 * n), np.ones(2 * n)]
     solution = linprog(
-        objective, A_ub=np.array(rows), b_ub=rhs, bounds=bounds + [(0, None)] * (2 * n), method="highs"
+        objective,
+        A_ub=np.array(rows),
+        b_ub=rhs,
+        bounds=bounds + [(0, None)] * (2 * n),
+        method="highs",
+        # The bounded worker is intentionally limited to two cores; keep the
+        # numerical solver single-threaded instead of saturating its CPU limit.
+        options={"threads": 1},
     )
     if not solution.success:
         return None

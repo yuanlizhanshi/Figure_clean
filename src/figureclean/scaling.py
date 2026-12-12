@@ -89,6 +89,12 @@ class TypographyConfig:
     font_scale: float = 1
     min_font_size_pt: float | None = None
     max_font_size_pt: float | None = None
+    # Axis ticks have an independent policy: apply the preferred size first,
+    # then (only if authorized) reduce uniformly along one axis to avoid
+    # overlap.  Body-size minimums do not silently override this policy.
+    preferred_tick_font_size_pt: float | None = None
+    min_tick_font_size_pt: float | None = 5.0
+    allow_tick_font_reduction: bool = False
     font_family: str | None = None
     font_weight: str | None = None
     text_color: str | None = None
@@ -109,7 +115,12 @@ class TypographyConfig:
             raise ValueError("Spacing mode must be natural or preserve")
         positive(self.target_font_size_pt, "Font size")
         positive(self.font_scale, "Font scale")
-        for name in ("min_font_size_pt", "max_font_size_pt"):
+        for name in (
+            "min_font_size_pt",
+            "max_font_size_pt",
+            "preferred_tick_font_size_pt",
+            "min_tick_font_size_pt",
+        ):
             if getattr(self, name) is not None:
                 positive(getattr(self, name), name)
         if (
@@ -118,6 +129,14 @@ class TypographyConfig:
             and self.min_font_size_pt > self.max_font_size_pt
         ):
             raise ValueError("Minimum font size must not exceed maximum")
+        if not isinstance(self.allow_tick_font_reduction, bool):
+            raise ValueError("Tick font reduction must be a Boolean")
+        if (
+            self.preferred_tick_font_size_pt is not None
+            and self.min_tick_font_size_pt is not None
+            and self.min_tick_font_size_pt > self.preferred_tick_font_size_pt
+        ):
+            raise ValueError("Minimum tick font size must not exceed the preferred tick size")
         self.font_size_mapping = {float(k): float(v) for k, v in self.font_size_mapping.items()}
         for k, v in self.font_size_mapping.items():
             positive(k, "Original font size")
@@ -471,11 +490,23 @@ def normalize_scene(source, scene, output, scale_config, typography, stroke, cat
                 "mapping": mapped(typography.font_size_mapping, base, base * scale),
                 "preset": typography.role_font_sizes.get(role, base * scale),
             }[typography.mode]
-            # Clamp final physical body size, after geometry scaling. Scripts retain ratios.
-            if typography.min_font_size_pt is not None:
-                target = max(target, typography.min_font_size_pt)
-            if typography.max_font_size_pt is not None:
-                target = min(target, typography.max_font_size_pt)
+            if role == "tick_label":
+                # Tick text has its own size contract.  The requested/body
+                # preferred size applies first; body minimums do not silently
+                # override it.  Reduction to the tick lower bound is a later,
+                # explicitly authorized stage.
+                preferred = typography.preferred_tick_font_size_pt
+                if preferred is None and typography.min_font_size_pt is not None:
+                    preferred = typography.min_font_size_pt
+                if preferred is not None:
+                    target = preferred
+            else:
+                # Clamp final physical body size, after geometry scaling.
+                # Scripts retain ratios.
+                if typography.min_font_size_pt is not None:
+                    target = max(target, typography.min_font_size_pt)
+                if typography.max_font_size_pt is not None:
+                    target = min(target, typography.max_font_size_pt)
         ratio = target / base / scale
         new_faces = list(faces)
         for i, span in enumerate(node):

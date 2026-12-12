@@ -6,7 +6,8 @@ This document describes the implemented V2 engine, not a future plan. The legacy
 
 ```text
 source PDF (immutable)
-  → existing PDF/SVG normalization and HarfBuzz/fontTools typography   (unchanged)
+  → global proportional scaling + HarfBuzz/fontTools typography        (unchanged)
+  → Tick-specific font adjustment (layout_v2/ticks.py)                 (authorized/optional)
   → Semantic structure recovery (layout_v2/structure_detection.py)
   → SceneGraph nodes, roles, evidence and relations                    (layout_v2/scene_graph.py)
   → Conflict planning from scenario A vs scenario B                    (planner.py, collision_graph.py)
@@ -56,7 +57,7 @@ Categorical row labels attach by measured gap to the nearest data core. A text w
 
 ## Local repair
 
-`collision_graph.py` builds STRtree components over movement envelopes. `planner.py` activates only components that contain a new/worsened overlap or page overflow. `solvers/separation.py` solves a bounded lexicographic LP (minimum displacement) per component with HiGHS. Every candidate is written to a checkpoint, remeasured with the export Inkscape build, and accepted only if:
+`collision_graph.py` builds STRtree components over movement envelopes. `planner.py` activates only components that contain a new/worsened overlap or page overflow. `solvers/separation.py` solves a bounded lexicographic LP (minimum displacement) per component with HiGHS. Every candidate is written to a checkpoint, remeasured with the host Inkscape AppImage (read-only `--query-all`; the writer container remains isolated for AI output), and accepted only if:
 
 - measured text conflicts do not increase;
 - overflow does not increase;
@@ -88,14 +89,37 @@ Checks:
 - annotation endpoint retention and label retention;
 - final exported glyph positions and font outlines in the separate export validator.
 
-Statuses:
+Statuses are deliberately separate:
 
-- `LAYOUT_PASS` — independent layout and semantic invariants pass.
-- `LAYOUT_PARTIAL` — layout is acceptable/improved but an invariant is unverified, or an unresolved conflict remains with a committed improvement.
-- `LAYOUT_FALLBACK` — unresolved conflicts and no validated improvement.
-- `EXPORT_FAILED` — the native writer or independent export validation failed.
+**Export quality** (`quality_status`): `PASS`, `PASS_WITH_WARNINGS`, `FAILED`.
 
-Semantic completeness is reported separately (`COMPLETE` / `PARTIAL_UNKNOWN`). A collision-free figure with unclassified locked objects is a layout pass with incomplete semantics, not a semantic success.
+**Layout optimization** (`layout_status`): `OPTIMIZED`, `PARTIALLY_OPTIMIZED`, `UNCHANGED`, `FALLBACK`. Layout never gates export.
+
+**Contract sections**: `scaling_compliance`, `typography_compliance`, `scientific_integrity`. These are the mandatory checks. A residual text overlap belongs to layout quality and is a warning, not a contract failure.
+
+Semantic completeness is reported separately (`COMPLETE` / `PARTIAL_UNKNOWN`). A collision-free figure with unclassified locked objects is not a semantic success, and an unoptimized figure can still be a valid export.
+
+## Mandatory vs best-effort
+
+Mandatory: requested physical size, global proportional scaling, requested typography, scientific objects/data relations, complete editable characters, native AI validity.
+
+Best-effort: tick reduction, local text separation, annotation movement, legend reflow, group placement.
+
+The engine never reverts the scaled/typography scene because a local refinement fails. Composer catches a layout-stage failure, restores the typography-only scene, records `layout_status = FALLBACK` and continues export.
+
+## Tick-specific typography
+
+`TypographyConfig` adds `preferred_tick_font_size_pt`, `min_tick_font_size_pt` and `allow_tick_font_reduction`. Body minimums do not silently override the tick policy.
+
+- Preferred tick size is applied first (or the body minimum when no tick preference is given).
+- Same-axis labels are reduced uniformly, only when the authorized reduction is enabled and only down to `min_tick_font_size_pt`.
+- Text is re-anchored (center or right edge) after shrinking so the label stays attached to its tick; tick marks and data mapping never move.
+- At the minimum, remaining overlap is allowed, export continues, and the warning reports the axis, region, object IDs, actual size and approximately required size.
+- Tick labels may only spread tangentially along their own axis during local repair.
+- Rotated ticks are left unchanged rather than changing their alignment; the limitation is warned.
+- The reduction stage has a bounded measurement budget; axes skipped by the budget are warned, not silently optimized.
+
+Non-tick text is never reduced for layout reasons. Its position may be best-effort adjusted, but unresolved overlap is a warning and the requested typography is retained.
 
 ## Why export clipping warnings changed for V2
 
@@ -107,14 +131,14 @@ Corpus: six Matplotlib figures (annotated scatter, heatmap + colorbar, 2×2 face
 
 | Figure | Export | Layout | Semantic | Axes recall / precision | Text role accuracy |
 |---|---|---|---|---|---|
-| annotated scatter | PASS | PASS | COMPLETE | 1.00 / 1.00 | 0.92 |
-| heatmap + colorbar | PASS | PASS | COMPLETE | 1.00 / 1.00 | 1.00 |
-| 2×2 facet | PASS | PASS | COMPLETE | 1.00 / 1.00 | 1.00 |
-| joint plot | PASS | PASS | COMPLETE | 1.00 / 1.00 | 1.00 |
-| inset plot | PASS | PASS | COMPLETE | 1.00 / 1.00 | 1.00 |
-| in-plot legend grid | PASS | PASS | COMPLETE | 1.00 / 1.00 | 1.00 |
-| ggplot2 facet | PASS | PASS | COMPLETE | n/a (no geometric GT) | 1.00 |
-| ComplexHeatmap | PASS | PASS | COMPLETE | n/a (no geometric GT) | 0.95 |
+| annotated scatter | PASS | OPTIMIZED | COMPLETE | 1.00 / 1.00 | 0.92 |
+| heatmap + colorbar | PASS | OPTIMIZED | COMPLETE | 1.00 / 1.00 | 1.00 |
+| 2×2 facet | PASS | OPTIMIZED | COMPLETE | 1.00 / 1.00 | 1.00 |
+| joint plot | PASS | UNCHANGED | COMPLETE | 1.00 / 1.00 | 1.00 |
+| inset plot | PASS | OPTIMIZED | COMPLETE | 1.00 / 1.00 | 1.00 |
+| in-plot legend grid | PASS | OPTIMIZED | COMPLETE | 1.00 / 1.00 | 1.00 |
+| ggplot2 facet | PASS | UNCHANGED | COMPLETE | n/a (no geometric GT) | 1.00 |
+| ComplexHeatmap | PASS | UNCHANGED | COMPLETE | n/a (no geometric GT) | 0.95 |
 
 The scatter miss is the legend title, which sits outside the detected legend bounds and remains a locked `Annotation`. The ComplexHeatmap miss assigns the colorbar title `z-score` to `PlotTitle`. Both are recorded as role-recall limitations, not relabeled as passes.
 
@@ -125,25 +149,30 @@ Command:
 ```bash
 python scripts/benchmark_layout_v2.py \
   --manifest .figureclean-work/layout-v2/development-manifest.json \
-  --output .figureclean-work/layout-v2/dev-v2-final6 \
+  --output .figureclean-work/layout-v2/final-dev-100 \
   --limit 100 --width-mm 80 --engine v2
 ```
 
 | Outcome | Count |
 |---|---|
-| `EXPORT_PASS` + `LAYOUT_PASS` | **96 / 100** |
-| `LAYOUT_PARTIAL` | 0 |
+| `EXPORT_PASS` | **96 / 100** |
+| `PASS` (clean) | 57 |
+| `PASS_WITH_WARNINGS` | 39 |
+| `LAYOUT_UNCHANGED` | 86 |
+| `LAYOUT_OPTIMIZED` | 10 |
 | `LAYOUT_FALLBACK` | 0 |
 | `EXPORT_FAILED` | 4 |
 | Semantic `COMPLETE` | 88 / 100 |
 | Semantic `PARTIAL_UNKNOWN` | 12 / 100 |
 | Text objects with a recovered owner | 9,773 / 9,991 (97.8 %) |
 
-All 96 exported samples were full layout passes; no exported sample was a partial or fallback. The failure category is therefore entirely export-stage, not automatic layout. Among the 96 exports, strict width compliance was 100 % (the export validator rejects any width deviation).
+All 96 exports satisfy scaling, typography and scientific-integrity compliance; strict width was exact in every V2 report. There were no layout fallbacks and no residual exported-glyph overlaps. Layout conflicts/overflow fell from 4 to 0 at this condition.
 
-Local repair was exercised: 12 committed transactions (text and annotation) and 11 moved annotation labels. The remaining samples had no new/worsened conflict under this condition.
+Warnings that made a result `PASS_WITH_WARNINGS` are intentionally explicit: 61 tick-overlap notices (mostly pre-existing/proportional-size labels with reduction not authorized), 26 pre-existing text overlaps retained from the source, 15 explicit font substitutions, and 15 other object/overflow notices.
 
-Timing (serial, bounded 2-core worker, 4 GiB process-group budget): P50 16.9 s, P95 96.4 s, maximum 170.9 s. Median recovered regions 5, maximum 61 (a large multi-panel figure).
+Local repair was exercised: 12 committed transactions and 11 moved annotation labels; 14 samples were `OPTIMIZED`.
+
+Timing (serial, bounded 2-core worker, 4 GiB process-group budget, single-threaded HiGHS, host AppImage for read-only measurement): P50 13.3 s, P95 83.1 s, maximum 117.5 s. Median recovered regions 5, maximum 61 (a large multi-panel figure).
 
 Semantic partials are concentrated in rich-text axis titles and categorical labels split into several typography objects adjacent to panel boundaries (`ψp,i`, `dm,i+λ`, `F8`, `ED`, `EC`). They remain locked; their ambiguity is recorded rather than assigned by nearest-panel guessing.
 
@@ -153,11 +182,11 @@ The same manifest and pipeline were run with `--engine legacy`. The legacy run w
 
 | First 51 paired samples | Legacy | V2 |
 |---|---|---|
-| `EXPORT_PASS` + `LAYOUT_PASS` | 0 | **49** |
-| `LAYOUT_PARTIAL` | 48 | 0 |
+| Full layout pass (previous pass/partial taxonomy) | 0 | **49** |
+| Legacy `LAYOUT_PARTIAL` | 48 | 0 |
 | `EXPORT_FAILED` | 3 | 2 |
 
-All 48 legacy partials became V2 layout passes. One input that failed legacy export (`01_mRNA_ribosome_HPG_growth_scatter_panels.pdf`, 56-text component) now passes V2 with a committed local separation transaction. The two remaining export failures are the same large-SVG writer failures in both engines, confirming they are engine-independent.
+All 48 legacy partials became V2 full layout passes. One input that failed legacy export (`01_mRNA_ribosome_HPG_growth_scatter_panels.pdf`, 56-text component) now passes V2 with a committed local separation transaction. The two remaining export failures are the same large-SVG writer failures in both engines, confirming they are engine-independent.
 
 ### Export failures (deterministic, retried)
 
@@ -174,37 +203,46 @@ The holdout was selected by page count and project family, outside the NB4 devel
 
 | Outcome | Count |
 |---|---|
-| `EXPORT_PASS` + `LAYOUT_PASS` | **17 / 24** |
-| `LAYOUT_FALLBACK` | 3 |
+| `EXPORT_PASS` | **20 / 24** |
+| `PASS` / `PASS_WITH_WARNINGS` | 1 / 19 |
+| `LAYOUT_UNCHANGED` | 20 |
+| `LAYOUT_FALLBACK` | 0 |
 | `EXPORT_FAILED` | 4 |
 
-- The three fallbacks are Cellchat `*_L-R_contribution.pdf` freeform network diagrams. V2 recovered no data region, kept unknown text locked, and refused to move a page-overflowing label without ownership evidence. This is the intended conservative behavior, but it is a layout failure, not a pass.
+- The three Cellchat `*_L-R_contribution.pdf` freeform diagrams previously reported `LAYOUT_FALLBACK`; under the revised policy they export normally, remain `LAYOUT_UNCHANGED`, and report the unmoved page-overflowing text and unknown ownership as warnings. No layout success is claimed for them.
 - The four export failures are Scientific Inkscape membership failures on rotated/symbol text (`Stress = …` in three NMDS plots and a `●` bullet). They occur before the native writer and are engine-independent.
-- Text ownership on the holdout was 261/291 (89.7 %); median one recovered region, maximum nine. P50 10.7 s, P95 15.7 s, maximum 341 s (one large input reached the wall-clock bound).
+- Text ownership on the holdout was 261/291 (89.7 %); median one recovered region, maximum nine. P50 8.0 s, P95 11.6 s, maximum 260 s.
 
-This result is deliberately below the development pass rate and below the 85 % acceptance target. It identifies freeform scientific diagrams and SI membership edge cases as the remaining generalization gap; no holdout-specific rule was added.
+Overall export success is **83.3 %**, still below the 85 % target because of the four pre-writer membership failures. The holdout was not used for tuning; the freeform and SI-membership gaps remain explicit.
 
 ## Width/font conditions (12 sampled dev figures)
 
-| Condition | Pass | Partial | Fallback | Export failed |
-|---|---|---|---|---|
-| 80 mm, proportional (main run) | 96/100 | 0 | 0 | 4 |
-| 89 mm, minimum body 6 pt | 0/12 | 4 | 6 | 2 |
-| 89 mm, minimum body 5 pt | 0/12 | 4 | 5 | 3 |
+| Condition | Export pass | Clean PASS | PASS_WITH_WARNINGS | Fallback | Export failed |
+|---|---|---|---|---|---|
+| 80 mm, proportional (main run) | see below | — | — | — | — |
+| 89 mm, body 6 pt, ticks 6→5 pt | **10/12** | 0 | 10 | 0 | 2 |
+| 89 mm, body 5 pt, ticks 5 pt | **10/12** | 0 | 10 | 0 | 2 |
 
-Root cause of the 89 mm failures: the requested global body-size floor is applied to tick and axis text as well, and the resulting label rows do not fit inside 89 mm. The LP proves that no displacement within 18 pt and the fixed width separates them; the engine refuses to shrink non-tick text below the request, rotate text, expand width, or drop labels. The reports identify the conflict source (`tick labels at the requested body size`). Where a conflict is physically infeasible, this is reported instead of being converted into a false pass.
+At 89 mm with the authorized tick policy, the previous result (`0/12` export passes, 6 fallbacks) becomes **10/12 exports** with `PASS_WITH_WARNINGS`, zero layout fallbacks, and full scaling/typography/scientific compliance for every exported sample. Layout conflicts fell:
 
-Options that remain for a user: lower the floor (the 5 pt run still fails the densest multi-panel figures), increase allowed height, or split the figure across pages. A future pipeline improvement is a tick-specific floor (ticks may go below the body floor while other text stays at the request).
+- 6 pt: 2108 → 1826 (−13.4 %); 47 tick groups adjusted or limited.
+- 5 pt: 1645 → 1452 (−11.7 %); 32 tick groups adjusted or limited.
+
+The two failures in each run are the known engine-independent writer failures (large flattened SVG and DejaVuSans-Oblique). The tick policy applies 6/5 pt first and reduces uniformly per axis only to the configured minimum; remaining overlaps retain the minimum size and are reported with the approximate required size. Non-tick text is never reduced.
+
+The remaining visual conflicts are real: at 89 mm the densest multi-panel figures still have axis-title/annotation overlap, and some ticks need ~1.3–2.4 pt to fully separate (below the configured 5 pt floor). They are visible in the contact sheets and reported, not counted as clean passes.
 
 ### Repeated Apply and resize
 
 `scripts/test_repeated_composer_scale.py` applies 183 → 89 → 183 → 89 mm four times on two figures with a 6 pt body floor:
 
 - every final width was exact (183.0000 / 89.0000 mm);
-- every text body size remained exactly 6.0 pt (subscript/superscript spans remain proportionally smaller by design);
-- no font or geometry constraint drifted across cycles.
+- every text body and tick body size remained exactly 6.0 pt (subscript/superscript spans remain proportionally smaller by design);
+- no font or geometry constraint drifted across cycles;
+- layout status was `UNCHANGED` at 183 mm and `UNCHANGED`/`PARTIALLY_OPTIMIZED` at 89 mm, never `FALLBACK`;
+- export quality was `PASS_WITH_WARNINGS` where the full-font-outline export check found residual overlaps, with specific object IDs. No clean `PASS` was claimed.
 
-The resulting export status at 183 mm and 89 mm is `LAYOUT_PARTIAL`: the independent export check finds small glyph-outline overlaps under the 6 pt body floor. V2's Inkscape-bbox collision pass did not see those sub-bounding-box overlaps, so the export stage correctly downgrades the result. This is a measurement-accuracy gap between the SVG bbox and full-font outlines; it never creates a false `LAYOUT_PASS` in the export report.
+This confirms that repeated Apply/resize no longer corrupts the requested width or font floor. The warning/partial status is a real visual residual, not a constraint violation.
 
 ## Implementation limits
 

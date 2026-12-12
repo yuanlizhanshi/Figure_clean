@@ -1,7 +1,6 @@
 """Measure rendered SVG independently; never accept planner collision totals."""
 
 import hashlib
-import os
 import subprocess
 from lxml import etree
 from shapely.geometry import box
@@ -11,12 +10,13 @@ from .collision_graph import excess, overlaps
 def measure(svg, runtime, *, timeout=180):
     """Query the same Inkscape build used for export, not a planning prediction."""
     root = etree.parse(str(svg)).getroot()
-    if os.environ.get("FIGURECLEAN_WORKER_CONTAINER") or getattr(runtime, "proof", None):
-        # The isolated writer sees the workspace through a container bind.
+    if getattr(runtime, "proof", None):
         command = runtime.command([str(svg), "--query-all"])
     else:
-        # Direct development runs use the installed AppImage so arbitrary
-        # temporary workspaces remain measurable without a bind mount.
+        # Read-only measurement runs in the installed AppImage.  It is usable
+        # both directly and inside the worker's user/network namespace, and it
+        # avoids the writer container's memory cgroup, which can OOM on very
+        # large scenes during --query-all.  The AI writer still runs isolated.
         command = [runtime.inkscape, str(svg), "--query-all"]
     run = subprocess.run(
         command,
@@ -99,6 +99,11 @@ def semantic_check(graph, observed, size, reference, result, *, tolerance_ratio=
     issues = []
     page_tolerance = max(0.5, 0.004 * max(size))
     page = box(0 - page_tolerance, 0 - page_tolerance, size[0] + page_tolerance, size[1] + page_tolerance)
+    annotation_moves = {
+        ident
+        for ident, delta in ((result.get("annotation_layout") or {}).get("moves") or {}).items()
+        if abs(delta[0]) + abs(delta[1]) > 0.01
+    }
     moved = []
     for node in graph.nodes.values():
         if node.metadata.get("kind") != "text" or node.parent in (None, "unknown"):
@@ -109,7 +114,7 @@ def semantic_check(graph, observed, size, reference, result, *, tolerance_ratio=
             continue
         delta = max(abs(after[0] - before[0]), abs(after[1] - before[1]),
                     abs(after[2] - before[2]), abs(after[3] - before[3]))
-        if delta > max_shift + 0.01:
+        if delta > max_shift + 0.01 and node.id not in annotation_moves:
             issues.append(dict(kind="text_shift_exceeds_budget", id=node.id, shift_pt=delta))
         if delta > 0.01:
             moved.append(dict(id=node.id, role=node.role, shift_pt=delta))

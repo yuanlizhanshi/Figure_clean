@@ -749,12 +749,15 @@ def _assign_text(record, regions, legends, figure):
     if tick_region is not None:
         r = _rbounds(tick_region)
         axis = _tick_anchor_line(record)[0]
+        # Tick labels may only spread tangentially along their own axis.  The
+        # perpendicular coordinate stays on the axis line, preserving the
+        # label-to-tick association; tick marks and data mapping never move.
         if axis == "x":
-            role, movement = "XTickLabel", "xy"
+            role, movement = "XTickLabel", "x"
         elif record["bbox_pt"][0] >= r[2] - size:
-            role, movement = "RightYTickLabel", "xy"
+            role, movement = "RightYTickLabel", "y"
         else:
-            role, movement = "YTickLabel", "xy"
+            role, movement = "YTickLabel", "y"
         return role, _rid(tick_region), movement, 0.92, [tick_evidence], axis, None
     if region is not None:
         r = _rcore(region)
