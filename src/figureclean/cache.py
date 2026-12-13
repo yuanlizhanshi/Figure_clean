@@ -31,6 +31,18 @@ def valid(manifest, paths):
         return False
 
 
+def _tree_size(directory):
+    """Use directory entry metadata and never follow links during eviction."""
+    size = 0
+    with os.scandir(directory) as entries:
+        for entry in entries:
+            if entry.is_dir(follow_symlinks=False):
+                size += _tree_size(entry.path)
+            elif entry.is_file(follow_symlinks=False):
+                size += entry.stat(follow_symlinks=False).st_size
+    return size
+
+
 def prune(root, maximum_bytes, ttl_seconds, now=None):
     """Evict least-recently-used inactive entries under an exclusive lease."""
     import fcntl
@@ -52,9 +64,7 @@ def prune(root, maximum_bytes, ttl_seconds, now=None):
                 continue
             if len(entry.name) != 64 or any(c not in "0123456789abcdef" for c in entry.name):
                 continue
-            size = sum(
-                path.stat().st_size for path in entry.rglob("*") if path.is_file() and not path.is_symlink()
-            )
+            size = _tree_size(entry)
             entries.append((entry.stat().st_mtime, size, entry))
         total = sum(size for _, size, _ in entries)
         for modified, size, entry in sorted(entries):

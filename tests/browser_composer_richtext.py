@@ -1,5 +1,6 @@
 """Auxiliary rich-text editing must survive native export without losing spaces."""
 
+import os
 from pathlib import Path
 from playwright.sync_api import sync_playwright
 
@@ -9,7 +10,7 @@ with sync_playwright() as p:
     page = b.new_page(viewport={"width": 1500, "height": 1100}, accept_downloads=True)
     errors = []
     page.on("pageerror", lambda e: errors.append(str(e)))
-    page.goto("http://127.0.0.1:8765")
+    page.goto(os.environ.get("COMPOSER_TEST_URL", "http://127.0.0.1:8765"))
     page.wait_for_function("window.composer?.project")
     page.locator("#new").click()
     page.wait_for_timeout(300)

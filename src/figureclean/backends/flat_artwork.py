@@ -132,7 +132,7 @@ def resolve_atomic_knockout(node):
     return True
 
 
-def flatten_artwork(source, target, inkscape, env, *, warn_page_text_clip=False, retain_all_text_clips=False):
+def flatten_artwork(source, target, inkscape, env, *, warn_page_text_clip=False, retain_all_text_clips=False, crop_windows=None):
     """Produce ungrouped artwork or fail without changing the source file."""
     root = etree.parse(str(source)).getroot()
     changes = fold_image_masks(root)
@@ -166,6 +166,7 @@ def flatten_artwork(source, target, inkscape, env, *, warn_page_text_clip=False,
             except ValueError:
                 pass
     output = []
+    crop_defs = {}
     group_count = 0
     # Non-inherited compositing must not be pushed into overlapping children.
     excluded = {
@@ -254,8 +255,24 @@ def flatten_artwork(source, target, inkscape, env, *, warn_page_text_clip=False,
                     f"Cannot flatten group compositing without changing appearance: {node.get('id')}"
                 )
             group_count += tag == "g"
+            start = len(output)
             for child in node:
                 visit(child, style, active)
+            # Intentional Composer windows must survive ordinary clip cleanup:
+            # retain hidden vectors and editable text under one native mask.
+            key = node.get("id")
+            if crop_windows and key in crop_windows:
+                x, y, w, h = crop_windows[key]
+                a, b, c, d, tx, ty = world(node)
+                points = [(x, y), (x + w, y), (x + w, y + h), (x, y + h)]
+                coords = [f"{a*u+c*v+tx:.15g} {b*u+d*v+ty:.15g}" for u, v in points]
+                clip_id = key + "_crop"
+                clip = etree.Element(f"{{{SVG}}}clipPath", id=clip_id)
+                etree.SubElement(clip, f"{{{SVG}}}path", d="M" + " L".join(coords) + " Z")
+                crop_defs[key] = clip
+                group = etree.Element(f"{{{SVG}}}g", id=key, attrib={"clip-path": f"url(#{clip_id})"})
+                group.extend(output[start:])
+                output[start:] = [group]
             return
         if tag not in {"path", "rect", "text", "image", "circle", "ellipse", "line", "polygon", "polyline"}:
             raise ValueError(f"Unresolved artwork element: {tag}")
@@ -409,14 +426,18 @@ def flatten_artwork(source, target, inkscape, env, *, warn_page_text_clip=False,
             for a in node.iterancestors()
         ):
             defs.append(deepcopy(node))
+    if crop_windows and set(crop_defs) != set(crop_windows):
+        raise ValueError("Could not preserve all panel crop masks")
+    defs.extend(crop_defs.values())
     root.extend(output)
     root.attrib.pop("transform", None)
     Path(target).write_bytes(etree.tostring(root, xml_declaration=True, encoding="UTF-8"))
     return dict(
         changes=changes,
         flattened_groups=group_count,
-        remaining_clip_count=0,
-        remaining_group_count=0,
+        remaining_clip_count=len(crop_defs),
+        remaining_group_count=len(crop_defs),
+        crop_masks=list(crop_defs),
         remaining_mask_count=0,
         text_rasterized=False,
         vector_rasterized=False,

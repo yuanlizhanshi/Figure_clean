@@ -71,6 +71,7 @@ const status = (text, error = false, busy = false) => {
   $("status").className = error ? "error" : busy ? "busy" : "";
   if (workCount) $("work-message").textContent = text;
   if (error) {
+    $("operation-error-hint").hidden = false;
     $("operation-error-message").textContent = text;
     if (!$("operation-error").open) $("operation-error").showModal();
   }
@@ -127,18 +128,27 @@ function commit() {
   updateProperties();
   layers();
 }
-let saveTimer;
+let saveTimer, queuedSave, saving = Promise.resolve();
+function flushAutosave() {
+  clearTimeout(saveTimer);
+  if (queuedSave) {
+    const snapshot = queuedSave;
+    const { own, value } = snapshot;
+    queuedSave = null;
+    const request = saving.catch(() => {}).then(() => api(`/api/projects/${own}`, "PUT", value));
+    saving = request;
+    request.catch(() => {
+      if (saving === request && !queuedSave) queuedSave = snapshot;
+    });
+  }
+  return saving;
+}
 function autosave() {
   clearTimeout(saveTimer);
-  const own = pid,
-    value = clone(project);
-  saveTimer = setTimeout(
-    () =>
-      api(`/api/projects/${own}`, "PUT", value).catch((e) =>
-        status("Autosave failed: " + e.message, true),
-      ),
-    500,
-  );
+  queuedSave = { own: pid, value: clone(project) };
+  saveTimer = setTimeout(() => {
+    flushAutosave().catch(e => status("Autosave failed: " + e.message, true));
+  }, 500);
 }
 function restore(text) {
   project = JSON.parse(text);
@@ -181,35 +191,68 @@ async function initialize(data) {
   library();
   await render();
   status("Ready · originals preserved");
-  for (const p of project.panels.filter((p) => p.mode === "scientific"))
-    await recompute(p.id);
+  await recomputeBatch(project.panels.filter(p => p.mode === "scientific"));
 }
-$("new").onclick = safe(async () =>
-  initialize(await api("/api/projects", "POST")),
-);
+let projectTransition;
+async function switchProject(url, body) {
+  if (projectTransition) return projectTransition;
+  projectTransition = (async () => {
+    await flushAutosave();
+    await initialize(await api(url, "POST", body));
+  })();
+  try {
+    await projectTransition;
+  } finally {
+    projectTransition = null;
+  }
+}
+$("new").onclick = safe(() => switchProject("/api/projects"));
 $("import").onclick = () => $("pdf-input").click();
 $("open").onclick = () => $("project-input").click();
 $("pdf-input").onchange = safe(async (e) => {
-  await importFiles(e.target.files);
-  e.target.value = "";
+  try {
+    await importFiles(e.target.files);
+  } finally {
+    e.target.value = "";
+  }
 });
 async function importFiles(files) {
-  for (const file of files) {
+  const batch = Array.from(files), failures = [];
+  if (projectTransition) await projectTransition;
+  const own = pid;
+  let pages = 0;
+  await flushAutosave();
+  for (const file of batch) {
+    if (pid !== own) return;
     status("Importing " + file.name, false, true);
     const form = new FormData();
     form.append("file", file);
-    const sources = await api(`/api/projects/${pid}/assets`, "POST", form);
-    for (const s of sources) project.sources[s.id] = s;
+    try {
+      const sources = await api(`/api/projects/${own}/assets`, "POST", form);
+      if (pid !== own) return;
+      for (const s of sources) project.sources[s.id] = s;
+      pages += sources.length;
+    } catch (error) {
+      failures.push(`${file.name}: ${error.message}`);
+    }
   }
-  commit();
-  library();
+  if (pid !== own) return;
+  if (pages) {
+    commit();
+    library();
+  }
+  if (failures.length) {
+    status(`Imported ${pages} page(s). Failed files:\n${failures.join("\n")}`, true);
+    $("operation-error-hint").hidden = true;
+    return;
+  }
   status("Pages ready · click a thumbnail to insert");
 }
 $("project-input").onchange = safe(async (e) => {
   if (!e.target.files[0]) return;
   const f = new FormData();
   f.append("file", e.target.files[0]);
-  await initialize(await api("/api/open", "POST", f));
+  await switchProject("/api/open", f);
   e.target.value = "";
 });
 $("save").onclick = safe(async () => {
@@ -265,6 +308,9 @@ function library() {
         () => {
           for (const p of chosen().filter((p) => p.source_id)) {
             p.source_id = s.id;
+            delete p.crop;
+            delete metadata[p.id];
+            if (p.mode === "scientific") p.formatting_width_pt = fullPanel(p).width;
             p.height_pt = (p.width_pt * s.height_pt) / s.width_pt;
             delete previews[p.id];
           }
@@ -377,6 +423,14 @@ for (const target of [$("assets"), $("workspace")]) {
     }
   });
 }
+function fullPanel(p) {
+  const [left, top, right, bottom] = p.crop || [0, 0, 1, 1];
+  const width = p.width_pt / (right - left), height = p.height_pt / (bottom - top);
+  return {width, height, dx: left * width, dy: top * height};
+}
+function panelImage(p) {
+  return previewElement(previews[p.id] || `/api/projects/${pid}/sources/${p.source_id}/preview`);
+}
 const previewElements = new Map();
 async function previewElement(url) {
   if (!previewElements.has(url)) {
@@ -395,15 +449,13 @@ async function render() {
 }
 async function renderScene() {
   for (const p of project.panels)
-    if (p.mode === "scientific" && !p.formatting_width_pt) p.formatting_width_pt = p.width_pt;
+    if (p.mode === "scientific" && !p.formatting_width_pt) p.formatting_width_pt = fullPanel(p).width;
   const token = ++renderGeneration;
   // Keep the previous complete frame visible until every image is ready.
   const panels = [...project.panels].filter(p => p.visible).sort((a, b) => a.z_index - b.z_index);
   let elements;
   try {
-    elements = await Promise.all(panels.map(p => previewElement(
-      previews[p.id] || `/api/projects/${pid}/sources/${p.source_id}/preview`
-    )));
+    elements = await Promise.all(panels.map(panelImage));
   } catch (error) {
     if (token === renderGeneration)
       status(`Preview unavailable; previous view retained. ${error.message}`, true);
@@ -459,6 +511,11 @@ async function renderScene() {
   }
   for (const [index, p] of panels.entries()) {
     const obj = new fabric.FabricImage(elements[index]);
+    if (p.crop) {
+      const [l, t, r, b] = p.crop;
+      obj.set({cropX: obj.width * l, cropY: obj.height * t,
+        width: obj.width * (r-l), height: obj.height * (b-t)});
+    }
     obj.set({
       left: p.x_pt,
       top: p.y_pt,
@@ -569,6 +626,7 @@ async function renderScene() {
 }
 function updateProperties() {
   const p = chosen()[0];
+  $("crop-reset").hidden = !chosen().some(q => q.crop && !q.locked);
   $("selection-name").textContent =
     p?.name || p?.text || `${selected.length} selected`;
   $("art-w").value = (project.artboard.width_pt / MM).toFixed(2);
@@ -589,7 +647,7 @@ function updateProperties() {
     $("font").value = p.typography_config.font_family || "";
     $("font-mode").value = p.typography_config.mode || "preserve";
     $("font-size").value = p.typography_config.target_font_size_pt || 8;
-    const scale = p.layout_config?.engine === "v2" ? 1 : p.width_pt / (p.formatting_width_pt || p.width_pt);
+    const scale = p.layout_config?.engine === "v2" ? 1 : fullPanel(p).width / (p.formatting_width_pt || fullPanel(p).width);
     $("font-size").value = (p.typography_config.target_font_size_pt || 8) * scale;
     $("font-min").value = p.typography_config.min_font_size_pt ? p.typography_config.min_font_size_pt * scale : "";
     $("font-max").value = p.typography_config.max_font_size_pt ? p.typography_config.max_font_size_pt * scale : "";
@@ -780,53 +838,44 @@ async function poll(job) {
     $("cancel-work").hidden = activeJobs.size === 0;
   }
 }
-async function recompute(id) {
-  beginWork("Updating panel typography and layout…");
-  try { return await recomputePanel(id); } finally { endWork(); }
+async function recomputeBatch(panels) {
+  // Only share completed previews within this operation, never across edits.
+  const results = new Map(), own = pid;
+  for (const panel of panels) {
+    if (pid !== own) break;
+    await recompute(panel.id, results);
+  }
 }
-async function recomputePanel(id) {
+async function recompute(id, results) {
+  beginWork("Updating panel typography and layout…");
+  try { return await recomputePanel(id, results); } finally { endWork(); }
+}
+function previewSignature(p) {
+  return JSON.stringify([p.source_id, p.width_pt, p.crop, p.mode, p.formatting_width_pt,
+    p.typography_config, p.font_resolution, p.stroke_config, p.layout_config]);
+}
+async function recomputePanel(id, results) {
   const p = item(id);
   if (!p?.source_id) return;
   const rev = (revisions[id] || 0) + 1;
   revisions[id] = rev;
-  const signature = JSON.stringify([
-      p.source_id,
-      p.width_pt,
-      p.mode,
-      p.formatting_width_pt,
-      p.typography_config,
-      p.font_resolution,
-      p.stroke_config,
-      p.layout_config,
-    ]),
-    own = pid;
+  const signature = previewSignature(p), own = pid;
   pending.add(id);
   status("Rebuilding panel from original scene…", false, true);
-  await new Promise((resolve) => setTimeout(resolve, 180));
+  if (!results) await new Promise(resolve => setTimeout(resolve, 180));
   if (pid !== own || revisions[id] !== rev) return;
   try {
-    const r = await poll(
-      await api(`/api/projects/${pid}/preview`, "POST", {
-        project: clone(project),
-        panel_id: id,
-        revision: rev,
-      }),
-    );
+    let r = results?.get(signature);
+    if (r) {
+      r = { ...clone(r), revision: rev };
+    } else {
+      r = await poll(await api(`/api/projects/${own}/preview`, "POST", {
+        project, panel_id: id, revision: rev,
+      }));
+    }
     if (pid !== own || revisions[id] !== rev || !item(id)) return;
     const live = item(id);
-    if (
-      signature !==
-      JSON.stringify([
-        live.source_id,
-        live.width_pt,
-        live.mode,
-        live.formatting_width_pt,
-        live.typography_config,
-        live.font_resolution,
-        live.stroke_config,
-        live.layout_config,
-      ])
-    ) {
+    if (signature !== previewSignature(live)) {
       status(
         "Panel changed while processing; applying latest settings",
         false,
@@ -835,8 +884,10 @@ async function recomputePanel(id) {
       setTimeout(() => recompute(id), 0);
       return;
     }
-    live.width_pt = r.size[0];
-    live.height_pt = r.size[1];
+    results?.set(signature, r);
+    const [left, top, right, bottom] = live.crop || [0, 0, 1, 1];
+    live.width_pt = r.size[0] * (right - left);
+    live.height_pt = r.size[1] * (bottom - top);
     previews[id] = r.preview;
     metadata[id] = r;
     if (r.warnings?.length) {
@@ -862,7 +913,7 @@ async function recomputePanel(id) {
       status(message, true);
     }
   } finally {
-    if (revisions[id] === rev) pending.delete(id);
+    if (pid === own && revisions[id] === rev) pending.delete(id);
   }
 }
 for (const [id, key] of [
@@ -991,6 +1042,10 @@ $("duplicate").onclick = () => {
     n.x_pt += 5 * MM;
     n.y_pt += 5 * MM;
     n.name = (p.name || "Object") + " copy";
+    if (p.source_id) {
+      if (previews[p.id]) previews[n.id] = previews[p.id];
+      if (metadata[p.id]) metadata[n.id] = clone(metadata[p.id]);
+    }
     (n.source_id ? project.panels : project.shapes).push(n);
     ids.push(n.id);
   }
@@ -1058,7 +1113,7 @@ async function apply(all = false) {
   status("Applying typography and optimizing layout…", false, true);
   for (const p of panels) {
     p.mode = $("mode").value;
-    p.formatting_width_pt = p.width_pt;
+    p.formatting_width_pt = fullPanel(p).width;
     p.typography_config = {
       mode: $("font-mode").value,
       target_font_size_pt: +$("font-size").value,
@@ -1085,14 +1140,17 @@ async function apply(all = false) {
     };
   }
   commit();
-  for (const p of panels) await recompute(p.id);
+  await recomputeBatch(panels);
 }
 $("apply").onclick = safe(() => apply());
 $("apply-all").onclick = safe(() => apply(true));
 function dataBox(p) {
   const panels = metadata[p.id]?.optimization?.panels;
   if (!panels?.length) return null;
-  const boxes = panels.map((p) => p.data_bounds);
+  const full = fullPanel(p);
+  const scale = full.width / metadata[p.id].final_size_pt[0];
+  const boxes = panels.map(panel => panel.data_bounds.map((v, i) =>
+    v * scale - (i % 2 ? full.dy : full.dx)));
   return [
     Math.min(...boxes.map((b) => b[0])),
     Math.min(...boxes.map((b) => b[1])),
@@ -1147,7 +1205,7 @@ for (const b of document.querySelectorAll("[data-align]"))
     commit();
     await render();
     if (["width", "height"].includes(action))
-      for (const p of ps) await recompute(p.id);
+      await recomputeBatch(ps);
   });
 function labelCaseText(text, mode) {
   if (mode === "upper") return text.toUpperCase();
@@ -1197,6 +1255,12 @@ function applyLabelControls(targets = null) {
   const family = $("label-font").value.trim() || "Arial";
   const styleValue = $("label-style").value;
   for (const shape of selected) {
+    // A size/font change fires before the Update text button receives its click.
+    if (!targets && selected.length === 1 && chosen()[0] === shape &&
+        shape.text !== $("label-text").value) {
+      shape.text = $("label-text").value;
+      delete shape.runs;
+    }
     shape.text = labelCaseText(shape.text || "", mode);
     for (const run of shape.runs || []) run.text = labelCaseText(run.text, mode);
     shape.case_mode = mode;
@@ -1346,6 +1410,7 @@ canvas.on("mouse:move", (e) => {
 });
 canvas.on("mouse:up", () => (panOrigin = null));
 document.addEventListener("keydown", (e) => {
+  if ($("crop-dialog").open) return;
   if (workCount) { e.preventDefault(); return; }
   if (document.activeElement?.isContentEditable || ["INPUT", "TEXTAREA", "SELECT"].includes(document.activeElement?.tagName))
     return;
@@ -1382,6 +1447,7 @@ $("export").onclick = safe(async () => {
   const failures = Object.values(metadata).filter(m => m.error).map(m => m.error);
   if (failures.length)
     throw Error("AI export blocked because these panels failed:\n" + failures.join("\n"));
+  await flushAutosave();
   const exportState = JSON.stringify(project);
   $("export").disabled = true;
   status("Generating native AI · original vector scenes", false, true);
@@ -1591,13 +1657,19 @@ function addAnnotationHandles(panels) {
   for (const p of panels) {
     if (!selected.includes(p.id) || p.locked) continue;
     const meta = metadata[p.id]; if (!meta?.annotation_layout) continue;
-    const ratio = p.width_pt / meta.final_size_pt[0];
+    const full = fullPanel(p), ratio = full.width / meta.final_size_pt[0];
     const angle = p.rotation_deg * Math.PI / 180;
-    const world = (x,y) => [p.x_pt + ratio*(x*Math.cos(angle)-y*Math.sin(angle)),p.y_pt + ratio*(x*Math.sin(angle)+y*Math.cos(angle))];
+    const world = (x,y) => {
+      const u = x*ratio - full.dx, v = y*ratio - full.dy;
+      return [p.x_pt + u*Math.cos(angle)-v*Math.sin(angle), p.y_pt + u*Math.sin(angle)+v*Math.cos(angle)];
+    };
     for (const r of meta.annotation_layout.graph) {
       if (!r.target || p.layout_config?.annotations?.locked?.includes(r.id)) continue;
       const text = meta.texts.find(t => t.id === r.id); if (!text) continue;
-      const b = text.bbox_pt, center = world((b[0]+b[2])/2,(b[1]+b[3])/2), target = world(...r.target);
+      const b = text.bbox_pt;
+      if (p.crop && (b[2]*ratio < full.dx || b[3]*ratio < full.dy ||
+          b[0]*ratio > full.dx+p.width_pt || b[1]*ratio > full.dy+p.height_pt)) continue;
+      const center = world((b[0]+b[2])/2,(b[1]+b[3])/2), target = world(...r.target);
       const line = new fabric.Line([...target,...center], {stroke:"#008477",strokeWidth:.5,selectable:false,evented:false});
       const handle = new fabric.Rect({left:center[0],top:center[1],originX:"center",originY:"center",width:(b[2]-b[0])*ratio,height:(b[3]-b[1])*ratio,angle:p.rotation_deg,fill:"rgba(0,132,119,0.08)",stroke:"#008477",strokeWidth:.4,hasControls:false});
       handle.panelId = p.id; handle.annotationId = r.id; handle.annotationStart = center; handle.annotationLine = line;
@@ -1613,7 +1685,7 @@ async function saveAnnotationDrag(o) {
   const p = item(o.panelId), meta = metadata[p.id];
   const r = meta.annotation_layout.graph.find(r => r.id === o.annotationId);
   const text = meta.texts.find(t => t.id === o.annotationId);
-  const angle = -p.rotation_deg*Math.PI/180, ratio = p.width_pt/meta.final_size_pt[0];
+  const angle = -p.rotation_deg*Math.PI/180, ratio = fullPanel(p).width/meta.final_size_pt[0];
   const dx=o.left-o.annotationStart[0],dy=o.top-o.annotationStart[1];
   const local=[(dx*Math.cos(angle)-dy*Math.sin(angle))/ratio,(dx*Math.sin(angle)+dy*Math.cos(angle))/ratio];
   p.layout_config.annotations.positions ||= {};
@@ -1671,10 +1743,10 @@ function addSemanticBounds(panels) {
     if (!selected.includes(p.id)) continue;
     const meta = metadata[p.id], nodes = meta?.layout_v2?.semantic_graph?.nodes;
     if (!nodes) continue;
-    const ratio = p.width_pt / meta.final_size_pt[0], a = p.rotation_deg * Math.PI / 180;
+    const full = fullPanel(p), ratio = full.width / meta.final_size_pt[0], a = p.rotation_deg * Math.PI / 180;
     for (const n of Object.values(nodes)) {
       if (!n.source_ids?.length || n.bounds?.length !== 4) continue;
-      const [x,y,x1,y1] = n.bounds;
+      const [x,y,x1,y1] = n.bounds.map((v,i) => v - (i%2 ? full.dy : full.dx)/ratio);
       canvas.add(new fabric.Rect({left:p.x_pt+ratio*(x*Math.cos(a)-y*Math.sin(a)),top:p.y_pt+ratio*(x*Math.sin(a)+y*Math.cos(a)),width:(x1-x)*ratio,height:(y1-y)*ratio,angle:p.rotation_deg,fill:"transparent",stroke:n.parent==="unknown"?"#bc7135":"#008477",strokeWidth:n.id===$("semantic-id").value?1:.3,selectable:false,evented:false}));
     }
   }

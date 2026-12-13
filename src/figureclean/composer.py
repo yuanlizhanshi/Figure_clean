@@ -45,6 +45,8 @@ class PanelInstance:
     stroke_config: dict = field(default_factory=dict)
     layout_config: dict = field(default_factory=dict)
     font_resolution: dict = field(default_factory=dict)
+    # Normalized edges of the visible window in the full, formatted panel.
+    crop: list[float] | None = None
 
 
 def finite(value, name, positive=False):
@@ -53,6 +55,20 @@ def finite(value, name, positive=False):
     if positive and value <= 0:
         raise ValueError(f"{name} must be positive")
     return value
+
+
+def crop_edges(panel):
+    crop = panel.get("crop")
+    if crop is None:
+        return 0, 0, 1, 1
+    if not isinstance(crop, list) or len(crop) != 4:
+        raise ValueError("Crop must contain four normalized edges")
+    left, top, right, bottom = [finite(v, "Crop edge") for v in crop]
+    if not (0 <= left < right <= 1 and 0 <= top < bottom <= 1):
+        raise ValueError("Crop must be a nonempty rectangle inside the panel")
+    if min(right - left, bottom - top) < 1e-6:
+        raise ValueError("Crop is too small")
+    return left, top, right, bottom
 
 
 class FigureComposer:
@@ -144,7 +160,8 @@ class FigureComposer:
         TypographyConfig(**config)
         for panel in self.project["panels"]:
             panel["mode"] = "scientific"
-            panel["formatting_width_pt"] = panel["width_pt"]
+            left, _, right, _ = crop_edges(panel)
+            panel["formatting_width_pt"] = panel["width_pt"] / (right - left)
             panel["typography_config"] = copy.deepcopy(config)
 
     def optimize_panel_layouts(self):
@@ -171,6 +188,7 @@ class FigureComposer:
         ids = []
         for panel in p["panels"]:
             PanelInstance(**panel)
+            crop_edges(panel)
             ids.append(panel["id"])
             if panel["source_id"] not in p["sources"]:
                 raise ValueError("Missing panel source")
@@ -253,6 +271,11 @@ class FigureComposer:
     @serialized_stage
     def prepare_panel(self, panel, runtime=None):
         """Recompute from a versioned original scene, never from a resized preview."""
+        # Layout and typography always operate on the entire uncropped scene.
+        left, top, right, bottom = crop_edges(panel)
+        if panel.get("crop"):
+            panel = dict(panel, width_pt=panel["width_pt"] / (right - left),
+                         height_pt=panel["height_pt"] / (bottom - top))
         resolution = FontResolutionConfig(**panel.get("font_resolution", {}))
         requested_family = panel["typography_config"].get("font_family")
         runtime = runtime or NativeRuntime(font=requested_family or resolution.family)
@@ -271,9 +294,7 @@ class FigureComposer:
             discovered = installed_faces(missing, runtime.env)
             runtime.fonts.extend(discovered)
             if discovered:
-                extra = FontCatalog(discovered, audit_cache=self.workspace / "cache")
-                catalog.fonts.update(extra.fonts)
-                catalog.audit.extend(extra.audit)
+                catalog.extend(discovered, audit_cache=self.workspace / "cache")
             # The local workflow explicitly permits Arial for unavailable faces.
             # The adapter verifies PDF style flags and coverage before substitution.
         source_fonts = [
@@ -300,7 +321,7 @@ class FigureComposer:
         if valid(base / "manifest.json", base_files):
             scene = json.loads(cache.read_text())
             geometry = base / "geometry.svg"
-            single_data = (base / "input.pdf").read_bytes()
+            single_data = None
         else:
             with pymupdf.open(stream=data, filetype="pdf") as doc, pymupdf.open() as single:
                 single.insert_pdf(doc, from_page=source["page"] - 1, to_page=source["page"] - 1)
@@ -319,10 +340,7 @@ class FigureComposer:
             )
             atomic_bytes(cache, json.dumps(scene).encode())
             seal(base / "manifest.json", base_files)
-        catalog = FontCatalog(
-            list(dict.fromkeys([*runtime.fonts, *scene.get("font_files", [])])),
-            audit_cache=self.workspace / "cache",
-        )
+        catalog.extend(scene.get("font_files", []), audit_cache=self.workspace / "cache")
         layout_options = dict(panel["layout_config"])
         layout_engine = layout_options.pop("engine", "legacy")
         v2_options = layout_options.pop("v2", {})
@@ -390,6 +408,8 @@ class FigureComposer:
                 text["intentional_change"] = True
         atomic_bytes(folder / "typography.json", json.dumps(result).encode())
         if scientific and layout_options and layout_options.get("mode") != "fixed":
+            if single_data is None:
+                single_data = (base / "input.pdf").read_bytes()
             configuration = LayoutConfig(
                 **({"unrecognized_layout": "preserve", "allow_size_expansion": False} | layout_options)
             )
@@ -493,6 +513,7 @@ class FigureComposer:
         )
         reports, expected = [], 0
         prepared = {}
+        crop_windows = {}
         combined = dict(texts=[], layout=dict(original_text_overlaps=[]), final_size_pt=[w, h])
         for index, panel in enumerate(sorted(self.project["panels"], key=lambda p: p["z_index"])):
             if not panel["visible"]:
@@ -517,18 +538,26 @@ class FigureComposer:
                 error.quality_status = getattr(exc, "quality_status", "FAILED")
                 raise error from exc
             actual_w, actual_h = result["final_size_pt"]
-            if abs(panel["height_pt"] - actual_h) > 0.05:
+            left, top, right, bottom = crop_edges(panel)
+            visible_h = actual_h * (bottom - top)
+            if abs(panel["height_pt"] - visible_h) > 0.05:
                 raise ValueError(
-                    f"{panel['name']}: height must be reconciled to {actual_h / MM:.4f} mm before export"
+                    f"{panel['name']}: height must be reconciled to {visible_h / MM:.4f} mm before export"
                 )
             prefix = f"panel{index}_"
+            angle = math.radians(panel["rotation_deg"])
+            dx, dy = actual_w * left, actual_h * top
+            origin_x = panel["x_pt"] - dx * math.cos(angle) + dy * math.sin(angle)
+            origin_y = panel["y_pt"] - dx * math.sin(angle) - dy * math.cos(angle)
+            if panel.get("crop"):
+                crop_windows[prefix + "scope"] = (dx * PX, dy * PX, actual_w * (right - left) * PX, visible_h * PX)
             source = namespace_svg(etree.parse(str(geometry)).getroot(), prefix, prefix + "scope")
             group = etree.SubElement(root, f"{{{SVG}}}g", id=prefix + "scope")
             group.set(f"{{{INKSCAPE}}}groupmode", "layer")
             group.set(f"{{{INKSCAPE}}}label", panel["name"])
             group.set(
                 "transform",
-                f"translate({panel['x_pt'] * PX},{panel['y_pt'] * PX}) rotate({panel['rotation_deg']})",
+                f"translate({origin_x * PX},{origin_y * PX}) rotate({panel['rotation_deg']})",
             )
             # Preserve page clipping; cleanup removes it only when provably redundant.
             defs = etree.SubElement(group, f"{{{SVG}}}defs")
@@ -543,15 +572,16 @@ class FigureComposer:
                     body.append(child)
             expected += len(result["texts"])
             reports.append(dict(id=panel["id"], name=panel["name"], result=result))
-            angle = math.radians(panel["rotation_deg"])
+            if panel.get("crop"):
+                reports[-1]["crop"] = panel["crop"]
             for original in result["texts"]:
                 text = copy.deepcopy(original)
                 text["id"] = prefix + text["id"]
                 for key in ("expected_origins_pt", "original_scaled_origins_pt"):
                     text[key] = [
                         [
-                            panel["x_pt"] + x * math.cos(angle) - y * math.sin(angle),
-                            panel["y_pt"] + x * math.sin(angle) + y * math.cos(angle),
+                            origin_x + x * math.cos(angle) - y * math.sin(angle),
+                            origin_y + x * math.sin(angle) + y * math.cos(angle),
                         ]
                         for x, y in text[key]
                     ]
@@ -576,6 +606,7 @@ class FigureComposer:
         v2_panels = any(p["layout_config"].get("engine") == "v2" for p in self.project["panels"])
         runtime.cleanup_options["warn_page_text_clip"] = not v2_panels
         runtime.cleanup_options["retain_all_text_clips"] = v2_panels
+        runtime.cleanup_options["crop_windows"] = crop_windows
         runtime.write(svg, candidate)
         checks = native_check(candidate, expected)
         with pymupdf.open(candidate) as doc:

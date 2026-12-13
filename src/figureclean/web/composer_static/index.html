@@ -115,6 +115,11 @@
           <button id="lock">Lock / unlock</button
           ><button id="hide">Hide / show</button>
         </div>
+        <div class="row">
+          <button id="crop-auto">去白边 · Trim</button>
+          <button id="crop-edit">裁切 · Crop</button>
+        </div>
+        <button id="crop-reset" hidden>恢复完整面板 · Reset crop</button>
         <h2>PANEL TYPOGRAPHY</h2>
         <p>Drag a corner or edit W / H to scale the entire panel proportionally, including text and strokes. Apply settings below to change internal typography.</p>
         <label
@@ -254,12 +259,37 @@
     <footer>
       <span id="status">Ready</span><span id="metrics">183 × 210 mm</span>
     </footer>
+    <dialog id="crop-dialog" aria-labelledby="crop-title">
+      <div class="crop-bar">
+        <h2 id="crop-title">裁切面板 · Crop</h2>
+        <span id="crop-name"></span>
+        <button id="crop-prev" aria-label="上一个面板">‹</button>
+        <button id="crop-next" aria-label="下一个面板">›</button>
+      </div>
+      <div id="crop-stage"><canvas id="crop-view" aria-label="裁切预览"></canvas></div>
+      <p id="crop-help">拖动边框调整范围，框内拖动平移，Shift + 拖动重新框选。下方为四边裁掉的距离。</p>
+      <div id="crop-fields">
+        <label>左 · mm<input id="crop-left" type="number" min="0" step="0.1"></label>
+        <label>上 · mm<input id="crop-top" type="number" min="0" step="0.1"></label>
+        <label>右 · mm<input id="crop-right" type="number" min="0" step="0.1"></label>
+        <label>下 · mm<input id="crop-bottom" type="number" min="0" step="0.1"></label>
+        <label>留白 · mm<input id="crop-pad" type="number" min="0" value="1" step="0.1"></label>
+        <button id="crop-detect">自动去白边</button>
+      </div>
+      <p id="crop-summary" role="status"></p>
+      <div class="crop-bar">
+        <button id="crop-full">恢复整页</button>
+        <span>仅遮挡框外内容，原始 PDF 保留</span>
+        <button id="crop-cancel">取消</button>
+        <button class="primary" id="crop-apply">应用裁切</button>
+      </div>
+    </dialog>
     <dialog id="result">
       <h2>Native AI export</h2>
       <div id="result-body"></div>
       <button onclick="this.closest('dialog').close()">Close</button>
     </dialog>
-    <dialog id="operation-error"><h2>Operation failed</h2><p id="operation-error-message" style="white-space:pre-wrap"></p><p>The previous preview remains visible. The failed changes have not been applied. Resolve this error and retry before exporting.</p><button onclick="this.closest('dialog').close()">Close</button></dialog>
+    <dialog id="operation-error"><h2>Operation failed</h2><p id="operation-error-message" style="white-space:pre-wrap"></p><p id="operation-error-hint">The previous preview remains visible. The failed changes have not been applied. Resolve this error and retry before exporting.</p><button onclick="this.closest('dialog').close()">Close</button></dialog>
     <div id="work-overlay" hidden role="status" aria-live="polite">
       <div class="work-card"><span class="work-spinner" aria-hidden="true"></span>
         <strong id="work-message">Processing…</strong>
@@ -270,6 +300,7 @@
     </div>
     <script src="/static/vendor/fabric.min.js"></script>
     <script src="/static/editor.js"></script>
+    <script src="/static/crop.js"></script>
   <dialog id="tick-warning"><h2>Layout warning / 排版提示</h2>
       <p></p><form method="dialog"><button>OK / 确定</button></form>
     </dialog>

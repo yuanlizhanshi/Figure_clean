@@ -57,10 +57,17 @@ class FontCatalog:
     """Explicit and discovered font files with per-character coverage checks."""
 
     def __init__(self, paths, *, audit_cache=None):
+        self.fonts, self.audit = {}, []
+        self.extend(paths, audit_cache=audit_cache)
+
+    def extend(self, paths, *, audit_cache=None):
+        """Load additional faces without reopening fonts already read for this panel."""
         from ..fonts import audited_font_metadata
 
-        self.fonts, self.audit = {}, []
+        known = {item["path"] for item in self.audit}
         for path in paths:
+            if str(path) in known:
+                continue
             path = Path(path)
             try:
                 data = path.read_bytes()

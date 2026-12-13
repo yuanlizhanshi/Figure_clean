@@ -1,5 +1,6 @@
 """Real handle resizing, rotation and independent scientific preview updates."""
 
+import os
 from pathlib import Path
 from playwright.sync_api import sync_playwright
 
@@ -10,10 +11,10 @@ pdf = Path(
 with sync_playwright() as p:
     b = p.chromium.launch(headless=True)
     page = b.new_page(viewport={"width": 1600, "height": 1100}, accept_downloads=True)
-    page.goto("http://127.0.0.1:8765")
+    page.goto(os.environ.get("COMPOSER_TEST_URL", "http://127.0.0.1:8765"))
     page.wait_for_function("window.composer?.project")
     page.locator("#new").click()
-    page.wait_for_timeout(250)
+    page.wait_for_function("!document.querySelector('main').inert")
     page.locator("#pdf-input").set_input_files(str(pdf))
     page.locator(".asset img").wait_for()
     page.locator(".asset img").click()
@@ -23,7 +24,7 @@ with sync_playwright() as p:
     page.locator("#w").fill("50")
     page.locator("#w").press("Tab")
     page.wait_for_function(
-        "document.querySelector('#status').textContent.startsWith('Panel ready')", timeout=120000
+        "document.querySelector('#status').textContent.startsWith('Size changed')", timeout=120000
     )
     page.wait_for_timeout(500)
     old = page.evaluate("composer.project.panels[0].width_pt")
@@ -37,7 +38,7 @@ with sync_playwright() as p:
     page.mouse.up()
     page.wait_for_function(f"composer.project.panels[0].width_pt > {old + 1}")
     page.wait_for_function(
-        "document.querySelector('#status').textContent.startsWith('Panel ready')", timeout=120000
+        "document.querySelector('#status').textContent.startsWith('Size changed')", timeout=120000
     )
     page.locator("#rotation").fill("12")
     page.locator("#rotation").press("Tab")

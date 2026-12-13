@@ -1,6 +1,7 @@
 """Resource selection, native HTML drop and pan-mode drag regressions."""
 
 import argparse
+import os
 from pathlib import Path
 from playwright.sync_api import sync_playwright
 
@@ -12,11 +13,11 @@ with sync_playwright() as p:
     page = browser.new_page(viewport={"width": 1600, "height": 1050})
     errors = []
     page.on("pageerror", lambda e: errors.append(str(e)))
-    page.goto("http://127.0.0.1:8765")
+    page.goto(os.environ.get("COMPOSER_TEST_URL", "http://127.0.0.1:8765"))
     page.wait_for_load_state("networkidle")
     page.wait_for_function("window.composer?.project")
     page.locator("#new").click()
-    page.wait_for_timeout(300)
+    page.wait_for_function("!document.querySelector('main').inert")
     page.locator("#pdf-input").set_input_files(str(pdf))
     page.locator(".asset img").wait_for()
     page.locator('[data-tool="pan"]').click()

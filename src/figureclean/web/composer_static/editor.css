@@ -316,3 +316,20 @@ input:focus-visible {
 .work-card { display: flex; flex-direction: column; align-items: center; gap: 14px; padding: 30px; max-width: 480px; border: 1px solid #b8d3cb; border-radius: 10px; background: white; box-shadow: 0 8px 32px #16352c22; text-align: center; }
 .work-spinner { width: 34px; height: 34px; border: 4px solid #d7e6e0; border-top-color: #006e63; border-radius: 50%; animation: spin .8s linear infinite; }
 .work-card small, #work-elapsed { color: #53665f; }
+
+#crop-dialog { width: min(860px, 94vw); padding: 18px 22px; color: var(--ink); }
+.crop-bar { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
+.crop-bar h2 { margin: 0; color: var(--accent); }
+.crop-bar span { flex: 1; color: #526761; }
+#crop-name { text-align: right; overflow-wrap: anywhere; }
+#crop-stage {
+  margin-top: 14px; height: min(51vh, 520px); display: grid; place-items: center;
+  background: #e2e8e5; border: 1px solid var(--line); padding: 12px;
+}
+#crop-view { touch-action: none; background: white; box-shadow: 0 1px 6px #18292025; }
+#crop-fields { display: grid; grid-template-columns: repeat(5,minmax(0,1fr)) auto; gap: 10px; align-items: end; }
+#crop-fields label:nth-child(5) { color: var(--accent); }
+#crop-summary { font-variant-numeric: tabular-nums; color: var(--accent); min-height: 1.4em; }
+#crop-dialog .crop-bar:last-child { border-top: 1px solid var(--line); padding-top: 12px; }
+#crop-dialog button:disabled { cursor: default; }
+@media (max-width: 650px) { #crop-fields { grid-template-columns: repeat(3, 1fr); } }

@@ -1,6 +1,7 @@
 """Browser-native export and scientific resize integration checks."""
 
 import json
+import os
 from pathlib import Path
 from playwright.sync_api import sync_playwright
 
@@ -10,7 +11,7 @@ with sync_playwright() as p:
     page = browser.new_page(viewport={"width": 1600, "height": 1100}, accept_downloads=True)
     errors = []
     page.on("pageerror", lambda e: errors.append(str(e)))
-    page.goto("http://127.0.0.1:8765")
+    page.goto(os.environ.get("COMPOSER_TEST_URL", "http://127.0.0.1:8765"))
     page.wait_for_function("window.composer?.project")
     page.locator("#project-input").set_input_files(str((ROOT / "Figure1.figureclean").resolve()))
     page.wait_for_function("composer.project.panels.length===4")
@@ -34,7 +35,7 @@ with sync_playwright() as p:
     with page.expect_download() as download:
         page.get_by_text("Download AI", exact=True).click()
     download.value.save_as(ROOT / "browser-Figure1.ai")
-    page.get_by_text("Close", exact=True).click()
+    page.locator("#result button").click()
     # A scientific request must return a new preview from original PDF geometry.
     page.evaluate("composer.selected([composer.project.panels[0].id])")
     page.wait_for_timeout(400)

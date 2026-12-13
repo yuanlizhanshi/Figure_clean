@@ -16,12 +16,12 @@ from ..audit import StageAudit
 from ..text.font_index import FontIndex, pdf_font_names
 
 
-def _file_digest(path, size, mtime_ns, ctime_ns):
+def _file_digest(path, size=None, mtime_ns=None, ctime_ns=None):
     """Hash contents even when a filesystem coalesces same-size write timestamps."""
     return hashlib.sha256(Path(path).read_bytes()).digest()
 
 
-def _installed_si_digest(directory, revision, version):
+def _installed_si_digest(directory, revision=None, version=None):
     """Hash actual dependency bytes, including in-place edits within one process."""
     digest = hashlib.sha256()
     for path in sorted(Path(directory).rglob("*.py")):
@@ -405,14 +405,15 @@ class NativeRuntime:
                     self.inkscape,
                     self.env,
                     warn_page_text_clip=self.cleanup_options.get("warn_page_text_clip", False),
+                    crop_windows=self.cleanup_options.get("crop_windows"),
                     retain_all_text_clips=self.cleanup_options.get("retain_all_text_clips", False),
                 )
             except Exception as exc:
                 raise ExportError("ANIM_OUTPUT", "flat artwork", str(exc)) from exc
             self.last_cleanup["flat_artwork"] = flat_report
             self.last_cleanup["pre_flat_remaining_clips"] = self.last_cleanup.get("remaining_clips", [])
-            self.last_cleanup["remaining_clips"] = []
-            self.last_cleanup["remaining_clip_count"] = 0
+            self.last_cleanup["remaining_clips"] = flat_report["crop_masks"]
+            self.last_cleanup["remaining_clip_count"] = flat_report["remaining_clip_count"]
             geometry = flat
         base_geometry = geometry
         color_started = time.perf_counter()
@@ -497,7 +498,10 @@ class NativeRuntime:
             structure = native_structure(output)
             self.last_cleanup["native_structure"] = structure
             output.with_suffix(".cleanup.json").write_text(json.dumps(self.last_cleanup, indent=2))
-            if any(structure.values()):
+            # Require exactly one intentional mask per cropped panel and no
+            # residual source masks, opacity masks or ordinary groups.
+            expected_masks = len(self.cleanup_options.get("crop_windows", {}))
+            if structure != dict(group_count=0, clipping_mask_count=expected_masks, opacity_mask_count=0):
                 output.unlink(missing_ok=True)
                 raise ExportError("ANIM_OUTPUT", "flat artwork validation", str(structure))
         if hasattr(self, "audit"):
@@ -528,14 +532,8 @@ class NativeRuntime:
     def fingerprint(self, stage="all", font_files=None):
         """Include actual engine, adapter, SI source and font identities in cache keys."""
         digest = hashlib.sha256()
-        revision = subprocess.run(
-            ["git", "-C", str(self.si), "rev-parse", "HEAD"],
-            capture_output=True,
-            timeout=10,
-        ).stdout.strip()
-        digest.update(
-            _installed_si_digest(str(self.si), revision, os.environ.get("FIGURECLEAN_BACKEND_VERSION", ""))
-        )
+        # SI identity comes from its actual source bytes, including uncommitted edits.
+        digest.update(_installed_si_digest(self.si))
         import uharfbuzz
 
         digest.update(uharfbuzz.__version__.encode())
@@ -564,8 +562,7 @@ class NativeRuntime:
         sources += [Path(p) for p in (self.fonts if font_files is None else font_files)]
         for path in sorted(sources):
             digest.update(str(path).encode())
-            st = path.stat()
-            digest.update(_file_digest(str(path), st.st_size, st.st_mtime_ns, st.st_ctime_ns))
+            digest.update(_file_digest(path))
         if stage == "all":
             if self.proof:
                 digest.update(Path(self.proof).read_bytes())

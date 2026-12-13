@@ -12,6 +12,10 @@ figureclean composer --port 8765
 
 Open **http://127.0.0.1:8765**. Import PDFs into the resource library, then click or drag the desired pages onto the artboard. Clicking an already placed resource selects its latest visible instance; use **+ Insert** or drag again to create another independent copy. New instances start offset to reduce accidental stacking. Insertion and layer/resource selection return to the arrow tool. The active tool is highlighted; press **V** to leave Pan mode. Use **Alt-drag** to move a selected panel beneath overlapping panels. Drag, corner/edge resize, rotation and numeric millimeter fields change the canonical project. Resizing preserves aspect ratio; zoom only changes the display. Shift-click or marquee-select panels for alignment and batch formatting.
 
+Select one or more visible, unlocked panels and click **Trim** to detect white margins on the current full previews. Review each proposal with ‹ / ›. Padding defaults to 1 mm. Check faint strokes, isolated labels and legends before applying. **Crop** lets you drag edges, move a window, Shift-drag a new rectangle, or enter margins in millimeters. Apply commits all drafts in one undo step. **Reset crop** restores the full scene at its current scale. Dimensions in the inspector describe the visible area. Rotation and scaling preserve the window. Recheck it after scientific reflow. Replacing a source clears its crop.
+
+The original PDF stays in the project. Native AI export uses a clipping mask per cropped panel and retains hidden artwork. Never use this for redaction. The full text inventory is validated, so diagnostics may include masked text.
+
 The right inspector provides typography, minimum font size, stroke width and optional scientific layout with flexible height. Apply formatting to the selection or all panels. A layout failure is reported explicitly. Resizing updates the canonical geometry only; clicking **Apply selected** / **Apply all** regenerates the panel preview and applies typography/layout. Preview requests are asynchronous; a stale response cannot overwrite a newer size/configuration. Scientific layout can change panel height, which is reflected on the canvas. Data-region alignment requires reliable detected regions; it never substitutes the PDF page box.
 
 Add bound A/B/C labels with **A₁**. The right-side **TEXT / LABEL** controls set case (`ABC` / `abc` / as typed), font size, family and whole-label style (Regular / Bold / Italic / Bold Italic). Changes apply to the selected label immediately; **Apply style to all labels** updates every label at once, and new labels inherit the current controls. Physical label size stays fixed while a panel moves or resizes. Select characters in the text field and use B/I/superscript/subscript controls for per-character rich text. Lines, arrows, rectangles, ellipses and brackets export as native vectors.
@@ -67,6 +71,10 @@ figureclean composer --port 8765
 ```
 
 打开 **http://127.0.0.1:8765**。导入 PDF 后，点击或拖动资源库中的页面到画板。重复点击已放置的资源只选择已有实例；点 **+ Insert** 或再次拖入才新增副本，新副本默认错开放置。插入图形、选择资源或图层时自动切回箭头选择工具；工具有高亮，可按 **V** 退出手形平移模式。重叠图形可先在图层中选中，再按住 **Alt** 拖动。支持拖动、角点/边缘等比例缩放、旋转、精确毫米输入、Shift 多选、框选、对齐和批量设置。缩放显示比例不改变输出尺寸。
+
+选中一个或多个可见、未锁定的面板，点击 **去白边 · Trim**，用 ‹ / › 检查每个面板的建议范围。默认留白 1 mm，自动检测采用完整预览中的近白像素，请检查浅色细线、坐标轴和图例。**裁切 · Crop** 支持拖动边框、框内平移、Shift 拖动重新框选，或按毫米输入四边裁掉的距离。批量应用可一次撤销。**恢复完整面板** 按当前比例还原整页。右侧宽高表示可见范围，旋转和缩放保留裁切；科学排版改变布局后请重新检查，替换源文件会重置裁切。
+
+项目保留原始 PDF。导出的 AI 为每个裁切面板保留一个剪切蒙版，框外内容仍在文件内，不能用于敏感信息脱敏。字形验证覆盖完整文本，因此诊断可能包含被遮挡文字。
 
 右侧可设置字体、最小字号、描边和允许增高的科研布局优化。布局不可行会明确报错。后台始终从原始场景重新计算，过期请求不会覆盖新的参数；返回的新高度会同步到画布。数据区域对齐依赖可靠识别，不把 PDF 页面边框当作坐标轴。
 
