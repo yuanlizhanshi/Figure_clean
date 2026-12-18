@@ -43,6 +43,7 @@ class PanelInstance:
     formatting_width_pt: float | None = None
     typography_config: dict = field(default_factory=dict)
     stroke_config: dict = field(default_factory=dict)
+    cleanup_config: dict = field(default_factory=dict)
     layout_config: dict = field(default_factory=dict)
     font_resolution: dict = field(default_factory=dict)
     # Normalized edges of the visible window in the full, formatted panel.
@@ -55,6 +56,23 @@ def finite(value, name, positive=False):
     if positive and value <= 0:
         raise ValueError(f"{name} must be positive")
     return value
+
+
+CLEANUP_DEFAULTS = dict(
+    remove_backgrounds=True,
+    remove_duplicates=True,
+    release_text_clipping=True,
+)
+
+
+def panel_cleanup(panel):
+    """Resolve validated per-panel PDF cleanup switches (conservative defaults on)."""
+    config = panel.get("cleanup_config", {})
+    if not isinstance(config, dict) or set(config) - set(CLEANUP_DEFAULTS):
+        raise ValueError("Unknown cleanup option")
+    if any(type(value) is not bool for value in config.values()):
+        raise ValueError("Cleanup options must be booleans")
+    return {**CLEANUP_DEFAULTS, **config}
 
 
 def crop_edges(panel):
@@ -201,6 +219,7 @@ class FigureComposer:
             TypographyConfig(**panel["typography_config"])
             FontResolutionConfig(**panel.get("font_resolution", {}))
             StrokeConfig(**panel["stroke_config"])
+            panel_cleanup(panel)
             if panel["layout_config"]:
                 layout = dict(panel["layout_config"])
                 if layout.pop("engine", "legacy") not in ("legacy", "v2"):
@@ -307,9 +326,11 @@ class FigureComposer:
             )
             in {"Arial", resolution.family}
         ]
+        cleanup = panel_cleanup(panel)
         key = hashlib.sha256(
             data
             + json.dumps(panel.get("font_resolution", {}), sort_keys=True).encode()
+            + json.dumps(cleanup, sort_keys=True).encode()
             + str(source["page"]).encode()
             + str(runtime.fingerprint(stage="geometry", font_files=source_fonts)).encode()
         ).hexdigest()
@@ -331,9 +352,7 @@ class FigureComposer:
                 single_data,
                 base,
                 dict(
-                    remove_backgrounds=True,
-                    remove_duplicates=True,
-                    release_text_clipping=True,
+                    **cleanup,
                     fallback_font_family="Arial",
                     font_resolution=panel.get("font_resolution", {}),
                 ),
@@ -347,8 +366,18 @@ class FigureComposer:
         if layout_engine not in ("legacy", "v2"):
             raise ValueError("Unknown layout engine")
         settings = {
-            k: panel[k] for k in ("width_pt", "mode", "typography_config", "stroke_config", "layout_config")
+            k: panel[k]
+            for k in (
+                "width_pt",
+                "mode",
+                "typography_config",
+                "stroke_config",
+                "layout_config",
+                "cleanup_config",
+            )
+            if k in panel
         }
+        settings["cleanup_config"] = cleanup
         settings["width_pt"] = round(settings["width_pt"], 9)
         settings["formatting_width_pt"] = (
             round(panel["formatting_width_pt"], 9) if panel.get("formatting_width_pt") else None
@@ -604,6 +633,12 @@ class FigureComposer:
         # delete characters from the native file.  Released clips are reported
         # as warnings; the legacy path keeps its stricter failure behavior.
         v2_panels = any(p["layout_config"].get("engine") == "v2" for p in self.project["panels"])
+        visible_cleanup = [
+            panel_cleanup(p) for p in self.project["panels"] if p["visible"]
+        ]
+        runtime.cleanup_options["remove_backgrounds"] = all(
+            options["remove_backgrounds"] for options in visible_cleanup
+        )
         runtime.cleanup_options["warn_page_text_clip"] = not v2_panels
         runtime.cleanup_options["retain_all_text_clips"] = v2_panels
         runtime.cleanup_options["crop_windows"] = crop_windows

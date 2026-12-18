@@ -172,6 +172,20 @@
         <label>Layout engine / 排版引擎
           <select id="layout-engine"><option value="legacy">Compatible / 兼容版</option><option value="v2">V2 experimental / 实验版</option></select>
         </label>
+        <h2>CLEANUP / 路径清理</h2>
+        <label
+          ><input id="clean-dup" type="checkbox" checked /> Remove duplicate paths /
+          清理重复路径</label
+        >
+        <label
+          ><input id="clean-bg" type="checkbox" checked /> Remove safe white
+          backgrounds / 清理白色背景</label
+        >
+        <label
+          ><input id="clean-clip" type="checkbox" checked /> Release text clipping
+          masks / 释放文字裁剪蒙版</label
+        >
+        <small>Retains data strokes and necessary clips; no curve simplification.</small>
         <details><summary>Semantic inspector / 结构检查</summary>
           <p id="semantic-status">Apply V2 to inspect structure.</p>
           <label><input type="checkbox" id="semantic-bounds" /> Show object bounds / 显示边界</label>

@@ -52,6 +52,27 @@ def test_project_rejects_zip_traversal(tmp_path):
     assert not (tmp_path / "escape.pdf").exists()
 
 
+def test_panel_cleanup_options_validate_and_default_true(tmp_path):
+    from figureclean.composer import panel_cleanup
+
+    assert panel_cleanup({}) == dict(
+        remove_backgrounds=True, remove_duplicates=True, release_text_clipping=True
+    )
+    assert panel_cleanup(
+        {"cleanup_config": {"remove_duplicates": False, "release_text_clipping": False}}
+    ) == dict(remove_backgrounds=True, remove_duplicates=False, release_text_clipping=False)
+    fig = FigureComposer(workspace=tmp_path / "work")
+    panel = fig.add_pdf(source(tmp_path))
+    panel["cleanup_config"] = {"remove_backgrounds": False}
+    fig.validate()
+    panel["cleanup_config"] = {"unknown": True}
+    with pytest.raises(ValueError, match="Unknown cleanup option"):
+        fig.validate()
+    panel["cleanup_config"] = {"remove_duplicates": "yes"}
+    with pytest.raises(ValueError, match="Cleanup options must be booleans"):
+        fig.validate()
+
+
 @pytest.mark.parametrize("key,value", [("x_pt", float("nan")), ("width_pt", 0), ("height_pt", -1)])
 def test_invalid_geometry(tmp_path, key, value):
     fig = FigureComposer(workspace=tmp_path / "work")

@@ -390,6 +390,7 @@ function addPanel(sid, x, y) {
       mode: "proportional",
       typography_config: {},
       stroke_config: {},
+      cleanup_config: {},
       layout_config: {},
     };
   project.panels.push(p);
@@ -657,6 +658,10 @@ function updateProperties() {
     $("color").value = p.typography_config.text_color || "#000000";
     $("optimize").checked = p.layout_config?.mode !== "fixed";
     $("layout-engine").value = p.layout_config?.engine || "legacy";
+    const cleanup = p.cleanup_config || {};
+    $("clean-dup").checked = cleanup.remove_duplicates !== false;
+    $("clean-bg").checked = cleanup.remove_backgrounds !== false;
+    $("clean-clip").checked = cleanup.release_text_clipping !== false;
     updateSemanticInspector(p);
     $("annotation-mode").value = p.layout_config?.annotations?.mode || (p.mode === "scientific" ? "preserve" : "smart");
     const previous = $("annotation-id").value;
@@ -852,7 +857,7 @@ async function recompute(id, results) {
 }
 function previewSignature(p) {
   return JSON.stringify([p.source_id, p.width_pt, p.crop, p.mode, p.formatting_width_pt,
-    p.typography_config, p.font_resolution, p.stroke_config, p.layout_config]);
+    p.typography_config, p.font_resolution, p.stroke_config, p.cleanup_config, p.layout_config]);
 }
 async function recomputePanel(id, results) {
   const p = item(id);
@@ -1130,6 +1135,11 @@ async function apply(all = false) {
     p.stroke_config = $("stroke").value
       ? { mode: "target", target_width_pt: +$("stroke").value }
       : {};
+    p.cleanup_config = {
+      remove_duplicates: $("clean-dup").checked,
+      remove_backgrounds: $("clean-bg").checked,
+      release_text_clipping: $("clean-clip").checked,
+    };
     p.layout_config = {
       ...(p.layout_config || {}),
       mode: $("optimize").checked ? "flexible_height" : "fixed",

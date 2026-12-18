@@ -16,7 +16,7 @@ Select one or more visible, unlocked panels and click **Trim** to detect white m
 
 The original PDF stays in the project. Native AI export uses a clipping mask per cropped panel and retains hidden artwork. Never use this for redaction. The full text inventory is validated, so diagnostics may include masked text.
 
-The right inspector provides typography, minimum font size, stroke width and optional scientific layout with flexible height. Apply formatting to the selection or all panels. A layout failure is reported explicitly. Resizing updates the canonical geometry only; clicking **Apply selected** / **Apply all** regenerates the panel preview and applies typography/layout. Preview requests are asynchronous; a stale response cannot overwrite a newer size/configuration. Scientific layout can change panel height, which is reflected on the canvas. Data-region alignment requires reliable detected regions; it never substitutes the PDF page box.
+The right inspector provides typography, minimum font size, stroke width, per-panel **Cleanup / 路径清理** switches (remove duplicate paths, remove safe white backgrounds, release text clipping masks; all on by default) and optional scientific layout with flexible height. Cleanup changes apply with **Apply selected** / **Apply all** and retain data strokes and necessary clipping; no curve simplification is performed. Apply formatting to the selection or all panels. A layout failure is reported explicitly. Resizing updates the canonical geometry only; clicking **Apply selected** / **Apply all** regenerates the panel preview and applies typography/layout. Preview requests are asynchronous; a stale response cannot overwrite a newer size/configuration. Scientific layout can change panel height, which is reflected on the canvas. Data-region alignment requires reliable detected regions; it never substitutes the PDF page box.
 
 Add bound A/B/C labels with **A₁**. The right-side **TEXT / LABEL** controls set case (`ABC` / `abc` / as typed), font size, family and whole-label style (Regular / Bold / Italic / Bold Italic). Changes apply to the selected label immediately; **Apply style to all labels** updates every label at once, and new labels inherit the current controls. Physical label size stays fixed while a panel moves or resizes. Select characters in the text field and use B/I/superscript/subscript controls for per-character rich text. Lines, arrows, rectangles, ellipses and brackets export as native vectors.
 
@@ -76,7 +76,7 @@ figureclean composer --port 8765
 
 项目保留原始 PDF。导出的 AI 为每个裁切面板保留一个剪切蒙版，框外内容仍在文件内，不能用于敏感信息脱敏。字形验证覆盖完整文本，因此诊断可能包含被遮挡文字。
 
-右侧可设置字体、最小字号、描边和允许增高的科研布局优化。布局不可行会明确报错。后台始终从原始场景重新计算，过期请求不会覆盖新的参数；返回的新高度会同步到画布。数据区域对齐依赖可靠识别，不把 PDF 页面边框当作坐标轴。
+右侧可设置字体、最小字号、描边、每个子图独立的**路径清理**开关（清理重复路径、清理白色背景、释放文字裁剪蒙版，默认全部开启）以及允许增高的科研布局优化。路径清理修改随 **Apply selected** / **Apply all** 生效；保留数据路径和必要裁剪，不简化科研曲线。布局不可行会明确报错。后台始终从原始场景重新计算，过期请求不会覆盖新的参数；返回的新高度会同步到画布。数据区域对齐依赖可靠识别，不把 PDF 页面边框当作坐标轴。
 
 点击 **A₁** 添加绑定的 A/B/C 标签，标签字号不随 panel 缩放。右侧 **TEXT / LABEL** 可设置大小写（`ABC` / `abc` / 按输入）、字号、字体和整体样式（Regular / Bold / Italic / Bold Italic）；修改立即作用于所选标签，**Apply style to all labels** 一次更新全部标签，新增标签继承当前控件设置。也可以独立拖动、解除绑定；在文字输入框选择字符后，可设置粗体、斜体、上下标等逐字符样式。线段、箭头、矩形、椭圆和括号输出为原生矢量。
 
